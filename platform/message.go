@@ -9,6 +9,9 @@ type MediaSegment struct {
 	File       string // populated for Kind == "image"
 	FileUnique string // stable image identifier when provided by the platform
 	URL        string // downloadable image URL (may expire on QQ/NapCat)
+	SubType    int    // OneBot image sub_type (0=normal photo, 1=sticker/meme, 2=flash)
+	Summary    string // OneBot summary text (e.g. "[动画表情]")
+	IsSticker  bool   // true when classified as a custom meme/sticker rather than a photo/screenshot
 }
 
 // Message contains the platform-neutral fields needed by Bendan commands.

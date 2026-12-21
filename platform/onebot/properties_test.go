@@ -220,7 +220,11 @@ func TestEventParsesRoleMediaAndUnsupportedSegments(t *testing.T) {
 		"message":[
 			{"type":"text","data":{"text":"哈哈"}},
 			{"type":"face","data":{"id":"178"}},
-			{"type":"image","data":{"file":"abc.jpg","file_unique":"uniq1","url":"https://example.com/a.jpg"}}
+			{"type":"image","data":{"file":"photo.png","file_unique":"uniq-photo","url":"https://example.com/photo.png","sub_type":0,"summary":""}},
+			{"type":"image","data":{"file":"sticker.gif","file_unique":"uniq-sticker","url":"https://example.com/sticker.gif","sub_type":1,"summary":"[动画表情]"}},
+			{"type":"image","data":{"file":"sticker2.jpg","file_unique":"uniq-sticker2","url":"https://example.com/s2.jpg","subType":"1"}},
+			{"type":"image","data":{"file":"flash.jpg","file_unique":"uniq-flash","url":"https://example.com/flash.jpg","sub_type":2,"summary":"[动画表情]"}},
+			{"type":"mface","data":{"emoji_id":"em1","url":"https://example.com/mface.gif","summary":"[商城表情]"}}
 		]
 	}`
 	var ev Event
@@ -231,8 +235,28 @@ func TestEventParsesRoleMediaAndUnsupportedSegments(t *testing.T) {
 	if msg == nil || msg.Sender.Role != "admin" || msg.Timestamp != 1700000123 || msg.HasUnsupportedMedia {
 		t.Fatalf("unexpected converted message: %#v", msg)
 	}
-	if len(msg.Segments) != 3 || msg.Segments[1].Kind != "face" || msg.Segments[1].FaceID != "178" || msg.Segments[2].Kind != "image" || msg.Segments[2].FileUnique != "uniq1" {
+	if len(msg.Segments) != 7 || msg.Segments[1].Kind != "face" || msg.Segments[1].FaceID != "178" {
 		t.Fatalf("unexpected segments: %#v", msg.Segments)
+	}
+	// photo (sub_type=0) -> IsSticker=false
+	if msg.Segments[2].IsSticker || msg.Segments[2].SubType != 0 {
+		t.Fatalf("ordinary photo misclassified as sticker: %#v", msg.Segments[2])
+	}
+	// sticker (sub_type=1) -> IsSticker=true
+	if !msg.Segments[3].IsSticker || msg.Segments[3].SubType != 1 {
+		t.Fatalf("sticker sub_type=1 not classified as sticker: %#v", msg.Segments[3])
+	}
+	// sticker (subType="1") -> IsSticker=true
+	if !msg.Segments[4].IsSticker || msg.Segments[4].SubType != 1 {
+		t.Fatalf("sticker subType=\"1\" not classified as sticker: %#v", msg.Segments[4])
+	}
+	// flash photo (sub_type=2) -> IsSticker=false even with summary
+	if msg.Segments[5].IsSticker {
+		t.Fatalf("flash photo sub_type=2 misclassified as sticker: %#v", msg.Segments[5])
+	}
+	// mface -> IsSticker=true
+	if !msg.Segments[6].IsSticker || msg.Segments[6].Kind != "image" || msg.Segments[6].FileUnique != "em1" {
+		t.Fatalf("mface not converted to sticker image: %#v", msg.Segments[6])
 	}
 
 	const rawUnsupported = `{

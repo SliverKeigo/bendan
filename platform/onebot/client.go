@@ -278,7 +278,14 @@ func (c *Client) SendSegments(ctx context.Context, chat platform.Chat, segments 
 			}
 		case "image":
 			if seg.File != "" {
-				wire = append(wire, map[string]any{"type": "image", "data": map[string]any{"file": seg.File}})
+				wire = append(wire, map[string]any{
+					"type": "image",
+					"data": map[string]any{
+						"file":     seg.File,
+						"sub_type": 1,
+						"summary":  "[动画表情]",
+					},
+				})
 			}
 		}
 	}

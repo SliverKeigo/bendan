@@ -146,14 +146,40 @@ func TestMediaStoreCacheDedupAndPathSafety(t *testing.T) {
 		}
 	}
 
-	// Round-trip BuildCanonical -> BuildOutgoingSegments with base64:// encoding.
+	// Ordinary photo/screenshot (IsSticker == false) must be skipped with ZERO HTTP downloads.
+	hitsBefore := hits.Load()
+	photoMsg := &platform.Message{
+		Chat:   platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u1"},
+		Segments: []platform.MediaSegment{
+			{Kind: "image", URL: "https://img.example.test/photo.png", FileUnique: "photo-1", SubType: 0, IsSticker: false},
+		},
+	}
+	if _, _, _, ok := BuildCanonical(ctx, photoMsg, media); ok {
+		t.Fatal("ordinary photo (IsSticker=false) should not be learned or cached")
+	}
+	if hits.Load() != hitsBefore {
+		t.Fatalf("ordinary photo triggered HTTP download (hits %d -> %d)", hitsBefore, hits.Load())
+	}
+
+	// Oversized static screenshot (1920x1080) must be rejected even if flagged as sticker.
+	bigImg := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	var bigBuf bytes.Buffer
+	if err := png.Encode(&bigBuf, bigImg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := media.SaveBytes(bigBuf.Bytes(), "big-shot"); err == nil {
+		t.Fatal("expected 1920x1080 static screenshot to be rejected by dimension guard")
+	}
+
+	// Round-trip BuildCanonical -> BuildOutgoingSegments with base64:// encoding for actual sticker.
 	msg := &platform.Message{
 		Chat:   platform.Chat{ID: "g1", Kind: "group"},
 		Sender: platform.User{ID: "u1"},
 		Segments: []platform.MediaSegment{
 			{Kind: "text", Text: "看图 "},
 			{Kind: "face", FaceID: "178"},
-			{Kind: "image", URL: "https://img.example.test/ok.png", FileUnique: "unique-1"},
+			{Kind: "image", URL: "https://img.example.test/ok.png", FileUnique: "unique-1", SubType: 1, IsSticker: true},
 		},
 	}
 	canonical, plain, pure, ok := BuildCanonical(ctx, msg, media)

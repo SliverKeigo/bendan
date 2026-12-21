@@ -1,12 +1,17 @@
 package learning
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,9 +25,11 @@ import (
 )
 
 const (
-	// MaxMediaBytes limits downloaded meme file size to prevent abuse/disk bloat.
-	MaxMediaBytes = 4 << 20 // 4 MiB
-	mediaTimeout  = 10 * time.Second
+	// MaxMediaBytes limits downloaded sticker file size (2 MiB accommodates animated GIF memes).
+	MaxMediaBytes = 2 << 20 // 2 MiB
+	// maxStaticStickerDim rejects misclassified large desktop screenshots/photos while permitting memes.
+	maxStaticStickerDim = 1200
+	mediaTimeout        = 10 * time.Second
 )
 
 // MediaStore caches learned QQ custom memes/images in a local mounted volume
@@ -129,6 +136,13 @@ func (m *MediaStore) SaveBytes(data []byte, fileUnique string) (string, error) {
 	ext, _, ok := extAndMimeForBytes(data)
 	if !ok {
 		return "", errors.New("unsupported image content type")
+	}
+	if ext != "gif" {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+			if cfg.Width > maxStaticStickerDim || cfg.Height > maxStaticStickerDim {
+				return "", fmt.Errorf("image dimensions %dx%d exceed sticker limit %d", cfg.Width, cfg.Height, maxStaticStickerDim)
+			}
+		}
 	}
 	sum := sha256.Sum256(data)
 	mediaID := hex.EncodeToString(sum[:12]) + "." + ext
@@ -285,8 +299,8 @@ func BuildCanonical(ctx context.Context, msg *platform.Message, media *MediaStor
 			canonBuf.WriteString(seg.FaceID)
 			canonBuf.WriteByte(']')
 		case "image":
-			if media == nil || seg.URL == "" {
-				// Cannot cache image reliably -> reject message so broken URLs aren't learned.
+			// Only cache and learn actual QQ memes/stickers, skipping ordinary photos & screenshots.
+			if !seg.IsSticker || media == nil || seg.URL == "" {
 				return "", "", false, false
 			}
 			mediaID, err := media.CacheImage(ctx, seg.URL, seg.FileUnique)

@@ -50,6 +50,42 @@ func hasUnsupportedCQ(s string) bool {
 	return false
 }
 
+// flexInt tolerates NapCat/OneBot fields sent as either a JSON number (1) or string ("1").
+type flexInt struct {
+	value int
+	set   bool
+}
+
+func (f *flexInt) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return nil
+	}
+	f.value = n
+	f.set = true
+	return nil
+}
+
+func isStickerSummary(summary string) bool {
+	s := strings.TrimSpace(summary)
+	if s == "" {
+		return false
+	}
+	for _, marker := range [...]string{"[动画表情]", "[表情]", "[表情包]", "[商城表情]"} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Message) UnmarshalJSON(data []byte) error {
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
@@ -61,13 +97,17 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	var segments []struct {
 		Type string `json:"type"`
 		Data struct {
-			Text       string `json:"text"`
-			QQ         string `json:"qq"`
-			Name       string `json:"name"`
-			ID         string `json:"id"`
-			File       string `json:"file"`
-			FileUnique string `json:"file_unique"`
-			URL        string `json:"url"`
+			Text       string  `json:"text"`
+			QQ         string  `json:"qq"`
+			Name       string  `json:"name"`
+			ID         string  `json:"id"`
+			File       string  `json:"file"`
+			FileUnique string  `json:"file_unique"`
+			URL        string  `json:"url"`
+			SubType    flexInt `json:"sub_type"`
+			SubTypeAlt flexInt `json:"subType"`
+			Summary    string  `json:"summary"`
+			EmojiID    string  `json:"emoji_id"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &segments); err != nil {
@@ -111,12 +151,36 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 				})
 			}
 		case "image":
+			subType := 0
+			if segment.Data.SubType.set {
+				subType = segment.Data.SubType.value
+			} else if segment.Data.SubTypeAlt.set {
+				subType = segment.Data.SubTypeAlt.value
+			}
+			summary := strings.TrimSpace(segment.Data.Summary)
+			isSticker := subType != 2 && (subType == 1 || strings.TrimSpace(segment.Data.EmojiID) != "" || isStickerSummary(summary))
 			m.Segments = append(m.Segments, platform.MediaSegment{
 				Kind:       "image",
 				File:       strings.TrimSpace(segment.Data.File),
 				FileUnique: strings.TrimSpace(segment.Data.FileUnique),
 				URL:        strings.TrimSpace(segment.Data.URL),
+				SubType:    subType,
+				Summary:    summary,
+				IsSticker:  isSticker,
 			})
+		case "mface":
+			if url := strings.TrimSpace(segment.Data.URL); url != "" {
+				m.Segments = append(m.Segments, platform.MediaSegment{
+					Kind:       "image",
+					FileUnique: strings.TrimSpace(segment.Data.EmojiID),
+					URL:        url,
+					SubType:    1,
+					Summary:    strings.TrimSpace(segment.Data.Summary),
+					IsSticker:  true,
+				})
+			} else {
+				m.HasUnsupportedMedia = true
+			}
 		case "xml", "json", "video", "record", "share", "forward", "file", "music", "node":
 			m.HasUnsupportedMedia = true
 		}

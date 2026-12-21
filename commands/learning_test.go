@@ -286,13 +286,21 @@ func TestHushSilencesRepliesWhileContinuingToLearnAndCacheMemes(t *testing.T) {
 		Sender: platform.User{ID: "11"},
 		Text:   "玛卡巴卡晚安",
 	})
-	// Meme sent while hushed.
+	// Custom sticker/meme sent while hushed -> cached; ordinary screenshot -> skipped!
 	Handle(ctx, &platform.Message{
 		ID:     "h3",
 		Chat:   group,
 		Sender: platform.User{ID: "12"},
 		Segments: []platform.MediaSegment{
-			{Kind: "image", URL: "https://meme.example.test/meme.png", FileUnique: "hush-meme-1"},
+			{Kind: "image", URL: "https://meme.example.test/meme.png", FileUnique: "hush-meme-1", SubType: 1, IsSticker: true},
+		},
+	})
+	Handle(ctx, &platform.Message{
+		ID:     "h3-photo",
+		Chat:   group,
+		Sender: platform.User{ID: "12"},
+		Segments: []platform.MediaSegment{
+			{Kind: "image", URL: "https://meme.example.test/screenshot.png", FileUnique: "hush-photo-1", SubType: 0, IsSticker: false},
 		},
 	})
 	// 3x repeat from different users while hushed -> must NOT trigger repeat reply!
