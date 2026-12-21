@@ -8,9 +8,14 @@ import (
 	"log"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sxyazi/bendan/commands"
 )
+
+type eventMetadata struct {
+	Delivery string `json:"delivery"`
+}
 
 const defaultQueueSize = 1024
 const defaultBatchSize = 50
@@ -123,19 +128,22 @@ func (s *Store) flush(parent context.Context, batch []commands.AutomaticReplyEve
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
+	const insertSQL = `
+		INSERT INTO bendan_auto_reply_events
+		(handler, chat_type, chat_hash, sender_hash, input_text, reply_text, metadata)
+		VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), $5, $6, $7::jsonb)`
+
+	var pgBatch pgx.Batch
 	for _, event := range batch {
-		metadata, _ := json.Marshal(map[string]string{"delivery": event.Delivery})
-		_, err = tx.Exec(ctx, `
-			INSERT INTO bendan_auto_reply_events
-			(handler, chat_type, chat_hash, sender_hash, input_text, reply_text, metadata)
-			VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), $5, $6, $7::jsonb)`,
+		metadata, _ := json.Marshal(eventMetadata{Delivery: event.Delivery})
+		pgBatch.Queue(insertSQL,
 			event.Handler, event.ChatKind, event.ChatHash, event.SenderHash,
 			event.InputText, event.ReplyText, metadata,
 		)
-		if err != nil {
-			log.Printf("automatic reply event batch failed count=%d error=%v", len(batch), err)
-			return
-		}
+	}
+	if err := tx.SendBatch(ctx, &pgBatch).Close(); err != nil {
+		log.Printf("automatic reply event batch failed count=%d error=%v", len(batch), err)
+		return
 	}
 	if err := tx.Commit(ctx); err != nil {
 		log.Printf("automatic reply event batch failed count=%d error=%v", len(batch), err)

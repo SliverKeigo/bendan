@@ -3,10 +3,14 @@
 .env
 .DS_Store
 dist
+!learning/web/dist/
+!learning/web/dist/**
 
 actions.json
+data/
 /doc/
 node_modules/
+learning/web/node_modules/
 /.vitepress/
 docs/.vitepress/cache/
 docs/.vitepress/dist/

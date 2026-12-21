@@ -30,14 +30,6 @@ func (b *recordingBot) ReplyText(_ context.Context, _ *platform.Message, text st
 	return &platform.Message{ID: "2"}, nil
 }
 
-func (*recordingBot) DeleteMessage(context.Context, *platform.Message) error { return nil }
-func (*recordingBot) PinMessage(context.Context, *platform.Message) error {
-	return platform.ErrUnsupported
-}
-func (*recordingBot) UnpinMessage(context.Context, platform.Chat, string) error {
-	return platform.ErrUnsupported
-}
-
 func withTestBot(t interface{ Cleanup(func()) }, bot platform.Bot) {
 	previous := Bot
 	Bot = bot

@@ -1,0 +1,498 @@
+package learning
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sxyazi/bendan/platform"
+)
+
+func makeTestPNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: r, G: g, B: b, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestTokenizerDeterministicAndCustomDict(t *testing.T) {
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatalf("NewTokenizer: %v", err)
+	}
+
+	sample := "今天晚上大家一起去吃重庆火锅还是喝珍珠奶茶"
+	first := tok.ExtractKeywords(sample, 3)
+	if len(first) == 0 || len(first) > 3 {
+		t.Fatalf("ExtractKeywords(%q) = %#v, want 1..3 keywords", sample, first)
+	}
+	for i := 0; i < 20; i++ {
+		got := tok.ExtractKeywords(sample, 3)
+		if strings.Join(got, "|") != strings.Join(first, "|") {
+			t.Fatalf("run %d nondeterministic: %#v vs %#v", i, got, first)
+		}
+	}
+
+	// Hot-reload custom dictionary term.
+	if err := tok.SetCustomDict([]string{"笨蛋群聊神器"}); err != nil {
+		t.Fatalf("SetCustomDict: %v", err)
+	}
+	custom := tok.ExtractKeywords("这个笨蛋群聊神器真的非常好用", 3)
+	found := false
+	for _, w := range custom {
+		if w == "笨蛋群聊神器" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("custom dict word not extracted: %#v", custom)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMediaStoreCacheDedupAndPathSafety(t *testing.T) {
+	pngBytes := makeTestPNG(t, 255, 10, 20)
+	var hits atomic.Int32
+
+	media, err := NewMediaStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			switch r.URL.Path {
+			case "/ok.png":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"image/png"}},
+					Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+				}, nil
+			case "/text":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/plain"}},
+					Body:       io.NopCloser(strings.NewReader("not an image")),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("not found")),
+				}, nil
+			}
+		}),
+	})
+
+	ctx := context.Background()
+	id1, err := media.CacheImage(ctx, "https://img.example.test/ok.png", "unique-1")
+	if err != nil {
+		t.Fatalf("CacheImage first: %v", err)
+	}
+	if !IsValidMediaID(id1) || !strings.HasSuffix(id1, ".png") {
+		t.Fatalf("unexpected media id %q", id1)
+	}
+	// Second call with same fileUnique hits memory+disk cache without HTTP request.
+	id2, err := media.CacheImage(ctx, "https://img.example.test/ok.png", "unique-1")
+	if err != nil || id2 != id1 {
+		t.Fatalf("CacheImage cached = (%q, %v), want %q", id2, err, id1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("HTTP hits = %d, want 1 (cached by file_unique)", hits.Load())
+	}
+	// Different URL/unique with identical bytes deduplicates to exact same SHA-256 ID.
+	id3, err := media.CacheImage(ctx, "https://img.example.test/ok.png", "unique-2")
+	if err != nil || id3 != id1 {
+		t.Fatalf("SHA-256 dedup failed: got %q, want %q (err=%v)", id3, id1, err)
+	}
+	if media.Count() != 1 {
+		t.Fatalf("media.Count() = %d, want 1", media.Count())
+	}
+
+	// Reject non-image payloads and bad URL schemes.
+	if _, err := media.CacheImage(ctx, "https://img.example.test/text", ""); err == nil {
+		t.Fatal("expected non-image payload to be rejected")
+	}
+	if _, err := media.CacheImage(ctx, "file:///etc/passwd", ""); err == nil {
+		t.Fatal("expected file:// URL to be rejected")
+	}
+
+	// Reject path traversal IDs.
+	for _, bad := range []string{"", "../secret.png", "a/b.png", "0123456789abcdef01234567.exe", "ABCDEF012345678901234567.png"} {
+		if IsValidMediaID(bad) {
+			t.Fatalf("IsValidMediaID(%q) = true, want false", bad)
+		}
+		if _, _, err := media.LoadMedia(bad); err == nil {
+			t.Fatalf("LoadMedia(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Round-trip BuildCanonical -> BuildOutgoingSegments with base64:// encoding.
+	msg := &platform.Message{
+		Chat:   platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u1"},
+		Segments: []platform.MediaSegment{
+			{Kind: "text", Text: "看图 "},
+			{Kind: "face", FaceID: "178"},
+			{Kind: "image", URL: "https://img.example.test/ok.png", FileUnique: "unique-1"},
+		},
+	}
+	canonical, plain, pure, ok := BuildCanonical(ctx, msg, media)
+	if !ok || pure || plain != "看图" || !strings.Contains(canonical, "[face:178]") || !strings.Contains(canonical, "[meme:"+id1+"]") {
+		t.Fatalf("BuildCanonical unexpected: canonical=%q plain=%q pure=%v ok=%v", canonical, plain, pure, ok)
+	}
+	segs, err := BuildOutgoingSegments(canonical, media)
+	if err != nil || len(segs) != 3 {
+		t.Fatalf("BuildOutgoingSegments = (%#v, %v), want 3 segments", segs, err)
+	}
+	if segs[0].Kind != "text" || segs[1].Kind != "face" || segs[1].FaceID != "178" || segs[2].Kind != "image" || !strings.HasPrefix(segs[2].File, "base64://") {
+		t.Fatalf("unexpected outgoing segments: %#v", segs)
+	}
+}
+
+func TestEngineLearnRepeatReplyAndBanInvariants(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	media, err := NewMediaStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, media, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTS := int64(1_700_000_000)
+	engine.now = func() time.Time { return time.Unix(baseTS, 0) }
+
+	// Learn "诶嘿" -> "诶嘿是什么意思啊" 4 times (with varied non-repeat cadence).
+	for i := 0; i < 4; i++ {
+		ts := baseTS + int64(i*20)
+		if _, err := engine.Observe(ctx, &platform.Message{
+			ID:        "q-" + strconv.Itoa(i),
+			Chat:      platform.Chat{ID: "g1", Kind: "group"},
+			Sender:    platform.User{ID: "u1"},
+			Text:      "诶嘿",
+			Timestamp: ts,
+		}, "bot", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.Observe(ctx, &platform.Message{
+			ID:        "a-" + strconv.Itoa(i),
+			Chat:      platform.Chat{ID: "g1", Kind: "group"},
+			Sender:    platform.User{ID: "u2"},
+			Text:      "诶嘿是什么意思啊",
+			Timestamp: ts + 1,
+		}, "bot", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify context->answer learned up to count=4.
+	cNode, err := store.FindContext(ctx, "诶嘿")
+	if err != nil || cNode == nil || cNode.Count < 4 {
+		t.Fatalf("expected learned context 诶嘿 count>=4, got %#v (err=%v)", cNode, err)
+	}
+
+	// Verify @bot count==1 fix: teach a fresh single-count pair and verify DecideReply can fire when TargetsBot==true.
+	_, _ = store.UpsertLearningPair(ctx, "单个测试词", "单次回复内容", "g1", "单次回复内容", baseTS, 6, 20)
+	singleObs := &Observation{
+		Message:    ChatMessage{GroupID: "g1", Canonical: "单个测试词", PlainText: "单个测试词", Keywords: "单个测试词", IsPureText: true, Timestamp: baseTS + 100},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: true,
+	}
+	repliedOnce := false
+	for i := 0; i < 40; i++ {
+		if reply, ok := engine.DecideReply(ctx, singleObs); ok && reply == "单次回复内容" {
+			repliedOnce = true
+			break
+		}
+	}
+	if !repliedOnce {
+		t.Fatal("upstream count==1 bug regressed: DecideReply never fired on TargetsBot=true for count=1 answer")
+	}
+
+	// Verify repeat detection: same user 3x must NOT trigger repeat; 3 messages from >=2 users MUST trigger repeat.
+	grpCfg := engine.GroupConfig(ctx, "g2")
+	grpCfg.BreakProbability = 0 // deterministic pure repeat
+	_ = engine.UpdateGroupConfig(ctx, grpCfg)
+
+	var lastObs *Observation
+	for i := 0; i < 3; i++ {
+		lastObs, err = engine.Observe(ctx, &platform.Message{
+			ID:        "same-" + strconv.Itoa(i),
+			Chat:      platform.Chat{ID: "g2", Kind: "group"},
+			Sender:    platform.User{ID: "u1"},
+			Text:      "复读测试",
+			Timestamp: baseTS + int64(i),
+		}, "bot", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, ok := engine.DecideRepeat(ctx, lastObs, "bot"); ok {
+		t.Fatal("same single user repeating 3x should NOT trigger bot repeat")
+	}
+
+	// Another user joins the repeat -> now triggers!
+	lastObs, err = engine.Observe(ctx, &platform.Message{
+		ID:        "other-1",
+		Chat:      platform.Chat{ID: "g2", Kind: "group"},
+		Sender:    platform.User{ID: "u2"},
+		Text:      "复读测试",
+		Timestamp: baseTS + 10,
+	}, "bot", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, kind, ok := engine.DecideRepeat(ctx, lastObs, "bot")
+	if !ok || rep != "复读测试" || kind != "learning_repeat" {
+		t.Fatalf("DecideRepeat = (%q, %q, %v), want (复读测试, learning_repeat, true)", rep, kind, ok)
+	}
+	// After bot records repeating it, bot must NOT repeat again immediately.
+	engine.RecordBotSent(ctx, "g2", "bot", "bot-rep-1", rep)
+	if _, _, ok := engine.DecideRepeat(ctx, lastObs, "bot"); ok {
+		t.Fatal("bot repeated the same message twice within cooldown window")
+	}
+
+	// Verify ban & 2-group promotion to global_ban.
+	engine.RecordBotSent(ctx, "g1", "bot", "bot-m1", "诶嘿是什么意思啊")
+	kw, msgID, globalPromoted, found, err := engine.BanFromMessage(ctx, "g1", "bot", "bot-m1")
+	if err != nil || !found || msgID != "bot-m1" || globalPromoted {
+		t.Fatalf("first ban = (%q, %q, %v, %v, %v), want group-scoped ban", kw, msgID, globalPromoted, found, err)
+	}
+	if banned, _ := store.IsBlacklisted(ctx, kw, "g1"); !banned {
+		t.Fatal("expected keyword blacklisted in g1")
+	}
+	if banned, _ := store.IsBlacklisted(ctx, kw, "g2"); banned {
+		t.Fatal("single-group ban should not block g2 yet")
+	}
+	// Second group bans same keyword -> promotes to global_ban!
+	globalPromoted, err = engine.BanKeyword(ctx, kw, "g2", false)
+	if err != nil || !globalPromoted {
+		t.Fatalf("second group ban did not promote to global_ban: %v, err=%v", globalPromoted, err)
+	}
+	if banned, _ := store.IsBlacklisted(ctx, kw, "g3"); !banned {
+		t.Fatal("expected global ban to block g3")
+	}
+}
+
+func TestEnginePlanSpeakUpstreamBugFixesAndHushRespect(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hushed := false
+	engine, err := NewEngine(ctx, store, nil, tok, func(gid string) bool { return hushed && gid == "g1" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dayStart := time.Date(2026, 12, 21, 10, 0, 0, 0, time.Local)
+	// Upstream Bug 1: 30 messages all at exact same timestamp (duration == 0) must NOT divide by zero!
+	for i := 0; i < 30; i++ {
+		_ = store.SaveMessage(ctx, ChatMessage{
+			GroupID:    "g1",
+			UserID:     "u1",
+			MessageID:  "m-" + strconv.Itoa(i),
+			Canonical:  "今天天气真不错呀",
+			PlainText:  "今天天气真不错呀",
+			Keywords:   "今天天气真不错呀",
+			IsPureText: true,
+			Timestamp:  dayStart.Unix(),
+		})
+	}
+	// Seed a learned context->answer pair meeting threshold=4.
+	for i := 0; i < 4; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "暖场上文", "暖场回复内容", "g1", "暖场回复内容", dayStart.Unix(), 6, 20)
+	}
+
+	// Advance clock 10 minutes after last message -> silent long enough.
+	engine.now = func() time.Time { return dayStart.Add(10 * time.Minute) }
+
+	// When hushed, PlanSpeak must skip g1.
+	hushed = true
+	if gid, _, _, ok := engine.PlanSpeak(ctx, "bot"); ok {
+		t.Fatalf("PlanSpeak fired on hushed group %q", gid)
+	}
+
+	// When unhushed, PlanSpeak succeeds without division-by-zero or empty-poke panic.
+	hushed = false
+	cfg := engine.GroupConfig(ctx, "g1")
+	cfg.SpeakPokeProbability = 1.0
+	_ = engine.UpdateGroupConfig(ctx, cfg)
+
+	gid, msgs, poke, ok := engine.PlanSpeak(ctx, "bot")
+	if !ok || gid != "g1" || len(msgs) == 0 || poke != "u1" {
+		t.Fatalf("PlanSpeak = (%q, %#v, %q, %v), want g1 + non-empty msgs + poke u1", gid, msgs, poke, ok)
+	}
+
+	// Upstream Bug 2: even if recent messages have empty UserID, SpeakPokeProbability=1 must not panic.
+	_ = store.SaveMessage(ctx, ChatMessage{
+		GroupID: "g1", UserID: "", Canonical: "系统测试消息", PlainText: "系统测试消息", Keywords: "系统测试消息", IsPureText: true, Timestamp: dayStart.Unix() + 1,
+	})
+	for i := 0; i < 5; i++ {
+		_ = store.SaveMessage(ctx, ChatMessage{
+			GroupID: "g1", UserID: "", Canonical: "无用户消息", PlainText: "无用户消息", Keywords: "无用户消息", IsPureText: true, Timestamp: dayStart.Unix() + 2,
+		})
+	}
+	if _, _, poke2, ok2 := engine.PlanSpeak(ctx, "bot"); !ok2 || poke2 != "" {
+		t.Fatalf("PlanSpeak with no non-bot speakers = (poke=%q, ok=%v), want empty poke and ok=true", poke2, ok2)
+	}
+
+	// Verify variant cap & retention pruning.
+	for i := 0; i < 30; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "变体测试", "变体键", "g1", "回复变体-"+strconv.Itoa(i), dayStart.Unix(), 6, MaxAnswerVariants)
+	}
+	ansPage, err := store.QueryAnswers(ctx, 0, "g1", "变体键", 1, 10)
+	if err != nil || len(ansPage.Items) != 1 || len(ansPage.Items[0].Messages) != MaxAnswerVariants {
+		t.Fatalf("answer variants not capped at %d: %#v", MaxAnswerVariants, ansPage)
+	}
+	removed, err := store.PruneMessagesBefore(ctx, dayStart.Unix()+100)
+	if err != nil || removed == 0 {
+		t.Fatalf("PruneMessagesBefore removed=%d err=%v, want >0", removed, err)
+	}
+}
+
+func TestWebUIAuthConfigBanMediaAndSecurity(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	media, err := NewMediaStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, media, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pngBytes := makeTestPNG(t, 12, 34, 56)
+	mediaID, err := media.SaveBytes(pngBytes, "u-meme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewWebHandler(engine, nil, WebConfig{
+		Username: "admin",
+		Password: "secret-password-123",
+		Secret:   "test-hmac-secret",
+	})
+
+	// 1. Index HTML loads without auth (renders SolidJS mount point).
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/learning/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Bendan 语料学习台") || !strings.Contains(rec.Body.String(), `<div id="root"></div>`) {
+		t.Fatalf("GET /learning/ status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 2. Unauthenticated API & media requests return 401.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/learning/api/overview", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated overview status=%d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/learning/api/media/"+mediaID, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated media status=%d, want 401", rec.Code)
+	}
+
+	// 3. Wrong password rejected.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/learning/api/login", strings.NewReader(`{"username":"admin","password":"wrong"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password status=%d, want 401", rec.Code)
+	}
+
+	// 4. Correct login issues HttpOnly session cookie.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/learning/api/login", strings.NewReader(`{"username":"admin","password":"secret-password-123"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie, got %#v", cookies)
+	}
+	sessionCookie := cookies[0]
+
+	authedReq := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.AddCookie(sessionCookie)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 5. Overview works & reports cached media count.
+	rr := authedReq(http.MethodGet, "/learning/api/overview", "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"cached_media":1`) {
+		t.Fatalf("overview status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 6. Save group config & read it back.
+	rr = authedReq(http.MethodPost, "/learning/api/config/group", `{"group_id":"888","enable":false,"answer_threshold":5,"answer_threshold_weights":[10,20],"repeat_threshold":4,"break_probability":0.5,"speak_enable":false,"speak_threshold":6,"speak_min_interval":600,"speak_continuously_probability":0.3,"speak_continuously_max_len":2,"speak_poke_probability":0.1}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("save group config status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = authedReq(http.MethodGet, "/learning/api/config/group?group_id=888", "")
+	var grp GroupConfig
+	if err := json.Unmarshal(rr.Body.Bytes(), &grp); err != nil || grp.Enable || grp.AnswerThreshold != 5 {
+		t.Fatalf("read back group config failed: %#v err=%v", grp, err)
+	}
+
+	// 7. Ban & unban via API.
+	rr = authedReq(http.MethodPost, "/learning/api/ban", `{"type":"keyword","keywords":"坏词","force_global":true}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ban API status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = authedReq(http.MethodGet, "/learning/api/blacklist?q=坏词", "")
+	var bl PageResult[BlacklistEntry]
+	if err := json.Unmarshal(rr.Body.Bytes(), &bl); err != nil || len(bl.Items) != 1 || !bl.Items[0].GlobalBan {
+		t.Fatalf("blacklist query unexpected: %#v err=%v", bl, err)
+	}
+	rr = authedReq(http.MethodDelete, "/learning/api/item?type=blacklist&id="+strconv.FormatInt(bl.Items[0].ID, 10), "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("delete blacklist status=%d", rr.Code)
+	}
+
+	// 8. Authenticated media endpoint serves exact cached PNG and rejects invalid IDs.
+	rr = authedReq(http.MethodGet, "/learning/api/media/"+mediaID, "")
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), pngBytes) {
+		t.Fatalf("GET media status=%d len=%d", rr.Code, rr.Body.Len())
+	}
+	rr = authedReq(http.MethodGet, "/learning/api/media/invalid_id", "")
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid media id status=%d, want 400", rr.Code)
+	}
+}

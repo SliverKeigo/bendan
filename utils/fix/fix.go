@@ -1,12 +1,12 @@
 package fix
 
 import (
-	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"path"
 	"strconv"
+	"strings"
 )
 
 type visitFn func(node ast.Node) ast.Visitor
@@ -15,78 +15,80 @@ func (fn visitFn) Visit(node ast.Node) ast.Visitor {
 	return fn(node)
 }
 
-// https://cs.opensource.google/go/x/tools/+/refs/tags/v0.1.12:internal/imports/fix.go;l=154
-// collectReferences builds a map of selector expressions, from
-// left hand side (X) to a set of right hand sides (Sel).
-func collectReferences(f *ast.File) map[string]map[string]bool {
-	refs := map[string]map[string]bool{}
+// collectReferences collects selector expressions for unimported packages in
+// deterministic first-appearance order. Only colliding stdlib basenames need
+// per-symbol maps; unique stdlib basenames only track presence.
+func collectReferences(f *ast.File, occur map[string]struct{}) (map[string]map[string]bool, []string) {
+	refs := make(map[string]map[string]bool)
+	seen := make(map[string]struct{})
+	var order []string
 
 	var visitor visitFn
 	visitor = func(node ast.Node) ast.Visitor {
 		if node == nil {
 			return visitor
 		}
-		switch v := node.(type) {
-		case *ast.SelectorExpr:
-			xident, ok := v.X.(*ast.Ident)
-			if !ok {
-				break
+		if v, ok := node.(*ast.SelectorExpr); ok {
+			if xident, ok := v.X.(*ast.Ident); ok && xident.Obj == nil && ast.IsExported(v.Sel.Name) {
+				pkgName := xident.Name
+				if _, imported := occur[pkgName]; imported {
+					return visitor
+				}
+				if _, exists := seen[pkgName]; !exists {
+					seen[pkgName] = struct{}{}
+					order = append(order, pkgName)
+				}
+				if _, collides := collidingStdlib[pkgName]; collides {
+					r := refs[pkgName]
+					if r == nil {
+						r = make(map[string]bool)
+						refs[pkgName] = r
+					}
+					r[v.Sel.Name] = true
+				}
 			}
-			if xident.Obj != nil {
-				// If the parser can resolve it, it's not a package ref.
-				break
-			}
-			if !ast.IsExported(v.Sel.Name) {
-				// Whatever this is, it's not exported from a package.
-				break
-			}
-			pkgName := xident.Name
-			r := refs[pkgName]
-			if r == nil {
-				r = make(map[string]bool)
-				refs[pkgName] = r
-			}
-			r[v.Sel.Name] = true
 		}
 		return visitor
 	}
 	ast.Walk(visitor, f)
-	return refs
+	return refs, order
 }
 
 func match(left string, right map[string]bool) string {
-	check := func(e []string) (i int) {
-		for _, v := range e {
-			if _, ok := right[v]; ok {
-				i++
+	if pkg, ok := uniqueStdlib[left]; ok {
+		if right != nil && len(right) == 0 {
+			return ""
+		}
+		return pkg
+	}
+	candidates, ok := collidingStdlib[left]
+	if !ok {
+		return ""
+	}
+	bestPath := ""
+	bestScore := 0
+	for _, cand := range candidates {
+		score := 0
+		for sym := range right {
+			if _, exists := cand.symbols[sym]; exists {
+				score++
 			}
 		}
-		return
-	}
-
-	// Make sure we try crypto/rand before math/rand.
-	if left == "rand" {
-		if check(stdlib["math/rand"]) > check(stdlib["crypto/rand"]) {
-			return "math/rand"
-		}
-		return "crypto/rand"
-	}
-
-	for l, r := range stdlib {
-		if path.Base(l) == left && check(r) > 0 {
-			return l
+		if score > bestScore {
+			bestScore = score
+			bestPath = cand.path
 		}
 	}
-	return ""
+	return bestPath
 }
 
 func Imports(code string) string {
 	f, err := parser.ParseFile(token.NewFileSet(), "", code, 0)
 	if err != nil {
-		return code
+		return ""
 	}
 
-	occur := map[string]struct{}{}
+	occur := make(map[string]struct{}, len(f.Imports))
 	for _, i := range f.Imports {
 		if i.Name != nil {
 			occur[i.Name.Name] = struct{}{}
@@ -95,17 +97,14 @@ func Imports(code string) string {
 		}
 	}
 
-	var buf bytes.Buffer
-	for left, right := range collectReferences(f) {
-		if _, ok := occur[left]; ok {
-			continue
-		}
-		if s := match(left, right); s != "" {
+	refs, order := collectReferences(f, occur)
+	var buf strings.Builder
+	for _, left := range order {
+		if s := match(left, refs[left]); s != "" {
 			buf.WriteString(`import"`)
-			buf.WriteString(match(left, right))
+			buf.WriteString(s)
 			buf.WriteString(`";`)
 		}
 	}
-
 	return buf.String()
 }

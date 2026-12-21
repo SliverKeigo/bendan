@@ -3,12 +3,13 @@ package commands
 import (
 	"context"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/sxyazi/bendan/commands/yes"
 	"github.com/sxyazi/bendan/platform"
 	"github.com/sxyazi/bendan/utils"
 )
@@ -21,7 +22,7 @@ const messageDeduplicationWindow = 10 * time.Minute
 
 var automaticReplySleep = time.Sleep
 var automaticReplyDelay = func() time.Duration {
-	return 500*time.Millisecond + time.Duration(rand.Intn(701))*time.Millisecond
+	return 500*time.Millisecond + time.Duration(rand.IntN(701))*time.Millisecond
 }
 
 func automaticReplyDelayEnabled() bool {
@@ -29,16 +30,79 @@ func automaticReplyDelayEnabled() bool {
 	return err == nil && enabled
 }
 
-type automaticReplyContextKey struct{}
-type automaticReplyMessageContextKey struct{}
+type automaticReplyStateKey struct{}
+
+type automaticReplyContext struct {
+	context.Context
+	message *platform.Message
+	handler string
+}
+
+func (c *automaticReplyContext) Value(key any) any {
+	if _, ok := key.(automaticReplyStateKey); ok {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+func automaticReplyState(ctx context.Context) *automaticReplyContext {
+	state, _ := ctx.Value(automaticReplyStateKey{}).(*automaticReplyContext)
+	return state
+}
+
+type ttlKey struct {
+	a, b string
+}
+
+type ttlEntry struct {
+	key    ttlKey
+	seenAt time.Time
+}
+
+// ttlSet maintains a bounded, O(1)-amortized FIFO-expiring set of timestamped keys.
+type ttlSet struct {
+	entries map[ttlKey]time.Time
+	queue   []ttlEntry
+	head    int
+}
+
+func newTTLSet() ttlSet {
+	return ttlSet{entries: make(map[ttlKey]time.Time)}
+}
+
+func (s *ttlSet) evict(now time.Time, window time.Duration) {
+	for s.head < len(s.queue) && now.Sub(s.queue[s.head].seenAt) >= window {
+		item := s.queue[s.head]
+		s.head++
+		if current, ok := s.entries[item.key]; ok && current.Equal(item.seenAt) {
+			delete(s.entries, item.key)
+		}
+	}
+	if s.head > 64 && s.head*2 >= len(s.queue) {
+		n := copy(s.queue, s.queue[s.head:])
+		clear(s.queue[n:])
+		s.queue = s.queue[:n]
+		s.head = 0
+	}
+}
+
+func (s *ttlSet) checkAndMark(key ttlKey, now time.Time, window time.Duration) bool {
+	s.evict(now, window)
+	if seenAt, ok := s.entries[key]; ok && now.Sub(seenAt) < window {
+		return false
+	}
+	s.entries[key] = now
+	s.queue = append(s.queue, ttlEntry{key: key, seenAt: now})
+	return true
+}
 
 var messageGuards = struct {
 	sync.Mutex
-	automaticReplies map[string]time.Time
-	messages         map[string]time.Time
+	automaticReplies ttlSet
+	messages         ttlSet
 }{
-	automaticReplies: make(map[string]time.Time),
-	messages:         make(map[string]time.Time),
+	automaticReplies: newTTLSet(),
+	messages:         newTTLSet(),
 }
 
 type namedHandler struct {
@@ -47,11 +111,10 @@ type namedHandler struct {
 }
 
 var directHandlers = []namedHandler{
-	{name: "hush_status", handle: HushStatus},
-	{name: "hush", handle: Hush},
 	{name: "whoami", handle: Whoami},
 	{name: "status", handle: Status},
 	{name: "actions", handle: Actions},
+	{name: "learn", handle: LearnCommand},
 	{name: "eval", handle: Eval},
 	{name: "me", handle: Me},
 	{name: "dontworry", handle: Dontworry},
@@ -71,6 +134,19 @@ func Handle(ctx context.Context, message *platform.Message) {
 	if message == nil || message.IsBot || !acceptMessage(message) {
 		return
 	}
+	if HushStatus(ctx, message) {
+		log.Printf("command handled sender=%q chat=%q handler=hush_status", message.Sender.ID, message.Chat.ID)
+		return
+	}
+	if hushed, toggled := handleHush(ctx, message); hushed {
+		if toggled {
+			log.Printf("command handled sender=%q chat=%q handler=hush", message.Sender.ID, message.Chat.ID)
+			return
+		}
+		// While hushed, Bendan stays silent but keeps learning from normal group chat.
+		observeLearningSilently(ctx, message)
+		return
+	}
 	for _, handler := range directHandlers {
 		if handler.handle(ctx, message) {
 			log.Printf("command handled sender=%q chat=%q handler=%s", message.Sender.ID, message.Chat.ID, handler.name)
@@ -78,17 +154,50 @@ func Handle(ctx context.Context, message *platform.Message) {
 		}
 	}
 
-	ctx = context.WithValue(ctx, automaticReplyContextKey{}, true)
-	ctx = context.WithValue(ctx, automaticReplyMessageContextKey{}, message)
-	if strings.Contains(message.Text, "还是") {
+	learningObs, repeated := observeAndMaybeRepeatLearning(ctx, message)
+	if repeated {
 		return
 	}
-	for _, handler := range automaticHandlers {
-		handlerCtx := context.WithValue(ctx, automaticReplyHandlerContextKey{}, handler.name)
-		if handler.handle(handlerCtx, message) {
-			log.Printf("automatic reply handled sender=%q chat=%q handler=%s", message.Sender.ID, message.Chat.ID, handler.name)
-			return
+
+	hints := yes.ScanHints(message.Text)
+	hasChoice := hints&yes.HintOr != 0 && strings.Contains(message.Text, "还是")
+	markCandidate := isMarkLead(message.Text)
+
+	if !hasChoice && (markCandidate || hints&(yes.HintRight|yes.HintIs|yes.HintCan|yes.HintLook) != 0) {
+		autoCtx := &automaticReplyContext{Context: ctx, message: message}
+		for _, handler := range automaticHandlers {
+			switch handler.name {
+			case "mark":
+				if !markCandidate {
+					continue
+				}
+			case "yes_right":
+				if hints&yes.HintRight == 0 {
+					continue
+				}
+			case "yes_is":
+				if hints&yes.HintIs == 0 {
+					continue
+				}
+			case "yes_can":
+				if hints&yes.HintCan == 0 {
+					continue
+				}
+			case "yes_look":
+				if hints&yes.HintLook == 0 {
+					continue
+				}
+			}
+			autoCtx.handler = handler.name
+			if handler.handle(autoCtx, message) {
+				log.Printf("automatic reply handled sender=%q chat=%q handler=%s", message.Sender.ID, message.Chat.ID, handler.name)
+				return
+			}
 		}
+	}
+
+	if learningObs != nil {
+		replyLearningFallback(ctx, message, learningObs)
 	}
 }
 
@@ -96,45 +205,31 @@ func acceptMessage(message *platform.Message) bool {
 	if message.ID == "" {
 		return true
 	}
-
 	now := time.Now()
-	key := message.Chat.ID + ":" + message.ID
+	key := ttlKey{a: message.Chat.ID, b: message.ID}
 	messageGuards.Lock()
-	defer messageGuards.Unlock()
-	for key, seenAt := range messageGuards.messages {
-		if now.Sub(seenAt) >= messageDeduplicationWindow {
-			delete(messageGuards.messages, key)
-		}
-	}
-	if _, seen := messageGuards.messages[key]; seen {
-		return false
-	}
-	messageGuards.messages[key] = now
-	return true
+	accepted := messageGuards.messages.checkAndMark(key, now, messageDeduplicationWindow)
+	messageGuards.Unlock()
+	return accepted
 }
 
 func canSend(ctx context.Context, chat platform.Chat, sender platform.User) bool {
-	if ctx.Value(automaticReplyContextKey{}) == nil {
+	if automaticReplyState(ctx) == nil {
 		return true
 	}
-
 	now := time.Now()
-	key := chat.ID + ":" + sender.ID
+	key := ttlKey{a: chat.ID, b: sender.ID}
 	messageGuards.Lock()
-	defer messageGuards.Unlock()
-	lastReply, replied := messageGuards.automaticReplies[key]
-	if replied && now.Sub(lastReply) < automaticReplyCooldown {
-		return false
-	}
-	messageGuards.automaticReplies[key] = now
-	return true
+	allowed := messageGuards.automaticReplies.checkAndMark(key, now, automaticReplyCooldown)
+	messageGuards.Unlock()
+	return allowed
 }
 
 func prepareSend(ctx context.Context, chat platform.Chat, sender platform.User) bool {
 	if !canSend(ctx, chat, sender) {
 		return false
 	}
-	if ctx.Value(automaticReplyContextKey{}) != nil && automaticReplyDelayEnabled() {
+	if automaticReplyState(ctx) != nil && automaticReplyDelayEnabled() {
 		automaticReplySleep(automaticReplyDelay())
 	}
 	return true
@@ -144,8 +239,8 @@ func resetMessageGuards(t interface{ Cleanup(func()) }) {
 	messageGuards.Lock()
 	previousAutomaticReplies := messageGuards.automaticReplies
 	previousMessages := messageGuards.messages
-	messageGuards.automaticReplies = make(map[string]time.Time)
-	messageGuards.messages = make(map[string]time.Time)
+	messageGuards.automaticReplies = newTTLSet()
+	messageGuards.messages = newTTLSet()
 	messageGuards.Unlock()
 	t.Cleanup(func() {
 		messageGuards.Lock()
@@ -156,7 +251,8 @@ func resetMessageGuards(t interface{ Cleanup(func()) }) {
 }
 
 func sendText(ctx context.Context, chat platform.Chat, text string) *platform.Message {
-	if message, automatic := ctx.Value(automaticReplyMessageContextKey{}).(*platform.Message); automatic && !prepareSend(ctx, chat, message.Sender) {
+	state := automaticReplyState(ctx)
+	if state != nil && state.message != nil && !prepareSend(ctx, chat, state.message.Sender) {
 		return nil
 	}
 	message, err := Bot.SendText(ctx, chat, text)
@@ -164,8 +260,8 @@ func sendText(ctx context.Context, chat platform.Chat, text string) *platform.Me
 		log.Printf("send text: %v", err)
 		return nil
 	}
-	if input, automatic := ctx.Value(automaticReplyMessageContextKey{}).(*platform.Message); automatic {
-		recordAutomaticReply(ctx, input, text, "send")
+	if state != nil && state.message != nil {
+		recordAutomaticReply(state, text, "send")
 	}
 	return message
 }
@@ -173,9 +269,10 @@ func sendText(ctx context.Context, chat platform.Chat, text string) *platform.Me
 func replyText(ctx context.Context, message *platform.Message, text string) *platform.Message {
 	chat := message.Chat
 	sender := message.Sender
-	if automaticMessage, automatic := ctx.Value(automaticReplyMessageContextKey{}).(*platform.Message); automatic {
-		chat = automaticMessage.Chat
-		sender = automaticMessage.Sender
+	state := automaticReplyState(ctx)
+	if state != nil && state.message != nil {
+		chat = state.message.Chat
+		sender = state.message.Sender
 	}
 	if !prepareSend(ctx, chat, sender) {
 		return nil
@@ -185,16 +282,8 @@ func replyText(ctx context.Context, message *platform.Message, text string) *pla
 		log.Printf("reply text: %v", err)
 		return nil
 	}
-	if input, automatic := ctx.Value(automaticReplyMessageContextKey{}).(*platform.Message); automatic {
-		recordAutomaticReply(ctx, input, text, "reply")
+	if state != nil && state.message != nil {
+		recordAutomaticReply(state, text, "reply")
 	}
 	return sent
-}
-
-func deleteMessage(ctx context.Context, message *platform.Message) bool {
-	if err := Bot.DeleteMessage(ctx, message); err != nil {
-		log.Printf("delete message: %v", err)
-		return false
-	}
-	return true
 }

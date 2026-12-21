@@ -2,8 +2,9 @@ package commands
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sxyazi/bendan/commands/yes"
 	"github.com/sxyazi/bendan/platform"
@@ -16,7 +17,7 @@ func yesSel(options [2][]string, token *yes.Token) string {
 	} else if yes.StableChoice(token) == 1 {
 		selected = options[1]
 	}
-	return selected[rand.Intn(len(selected))]
+	return selected[rand.IntN(len(selected))]
 }
 
 func YesRight(ctx context.Context, message *platform.Message) bool {
@@ -26,7 +27,8 @@ func YesRight(ctx context.Context, message *platform.Message) bool {
 	}
 
 	var options [2][]string
-	switch []rune(token.Word)[0] {
+	firstRune, _ := utf8.DecodeRuneInString(token.Word)
+	switch firstRune {
 	case '对':
 		options = [2][]string{{"对", "对的", "emm好像挺对的"}, {"no", "不对", "不大对"}}
 	case '是':
@@ -119,7 +121,7 @@ func YesLook(ctx context.Context, message *platform.Message) bool {
 	}
 	if rand.Float64() > .9 {
 		options := []string{"你的呢", "看看你的", "can can need"}
-		text := options[rand.Intn(len(options))]
+		text := options[rand.IntN(len(options))]
 		if message.ReplyTo == nil {
 			sendText(ctx, message.Chat, text)
 		} else {

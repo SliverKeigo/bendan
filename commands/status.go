@@ -27,7 +27,19 @@ func Status(ctx context.Context, message *platform.Message) bool {
 	}
 	_, _, zh, latin := actionLexiconStatus()
 	_, hushed := hushUntil(message.Chat.ID)
-	replyText(ctx, message, fmt.Sprintf("Bendan 状态\nOneBot：%s\n运行时间：%s\n动作词表：中文 %d，英文 %d\n当前会话：%s", connection, formatDuration(time.Since(startedAt)), zh, latin, hushStatus(hushed)))
+	learnSummary := "未启用"
+	if engine := LearningEngine(); engine != nil {
+		globalCfg := engine.GlobalConfig()
+		if !globalCfg.TotalEnable {
+			learnSummary = "全局关闭"
+		} else if message.Chat.Kind == "group" {
+			grpCfg := engine.GroupConfig(ctx, message.Chat.ID)
+			learnSummary = onOffCN(grpCfg.Enable)
+		} else {
+			learnSummary = "全局开启"
+		}
+	}
+	replyText(ctx, message, fmt.Sprintf("Bendan 状态\nOneBot：%s\n运行时间：%s\n动作词表：中文 %d，英文 %d\n群聊学习：%s\n当前会话：%s", connection, formatDuration(time.Since(startedAt)), zh, latin, learnSummary, hushStatus(hushed)))
 	return true
 }
 

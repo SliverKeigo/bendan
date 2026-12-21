@@ -9,9 +9,14 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/sxyazi/bendan/utils/fix"
 )
+
+const evalUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1321.0"
+
+var evalHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
 type Go struct{}
 
@@ -25,7 +30,7 @@ type goResult struct {
 }
 
 var reGoFnEntry = regexp.MustCompile(`func\s+main\s*\(\s*\)\s*{(?:\s|\b)`)
-var reGoPackEntry = regexp.MustCompile(`package\s+main\s*(?:;|$)`)
+var reGoPackEntry = regexp.MustCompile(`(?m)package[ \t]+main[ \t]*(?:;|\r?\n|$)`)
 var reGoComment = regexp.MustCompile(`(?m)^\s*//.*$`)
 
 func (*Go) compile(code string) string {
@@ -52,10 +57,17 @@ func (*Go) compile(code string) string {
 	}
 
 	// Add imports for all the packages used
-	if s := fix.Imports(buf.String()); s != "" {
-		return reGoPackEntry.ReplaceAllString(buf.String(), "${0}"+s)
+	src := buf.String()
+	if s := fix.Imports(src); s != "" {
+		if loc := reGoPackEntry.FindStringIndex(src); loc != nil {
+			sep := ""
+			if last := src[loc[1]-1]; last != ';' && last != '\n' {
+				sep = ";"
+			}
+			return src[:loc[1]] + sep + s + src[loc[1]:]
+		}
 	}
-	return buf.String()
+	return src
 }
 
 func (g *Go) Eval(code string) []string {
@@ -66,14 +78,21 @@ func (g *Go) Eval(code string) []string {
 	}
 
 	// Set up the request
-	req, err := http.PostForm("https://go.dev/_/compile", data)
+	req, err := http.NewRequest(http.MethodPost, "https://go.dev/_/compile", strings.NewReader(data.Encode()))
 	if err != nil {
 		return []string{"Error: " + err.Error()}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1321.0")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", evalUserAgent)
+
+	resp, err := evalHTTPClient.Do(req)
+	if err != nil {
+		return []string{"Error: " + err.Error()}
+	}
+	defer resp.Body.Close()
 
 	// Read the response
-	b, err := io.ReadAll(req.Body)
+	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return []string{"Error: " + err.Error()}
 	}

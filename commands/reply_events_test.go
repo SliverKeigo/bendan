@@ -18,11 +18,10 @@ func (r *collectingReplyRecorder) Record(event AutomaticReplyEvent) {
 func TestHandleRecordsSuccessfulAutomaticReply(t *testing.T) {
 	resetMessageGuards(t)
 	previousBot := Bot
-	previousRecorder := automaticReplyRecorder
-	previousSalt := automaticReplyHashSalt
+	previousConfig := automaticReplyConfig.Load()
 	t.Cleanup(func() {
 		Bot = previousBot
-		SetAutomaticReplyRecorder(previousRecorder, previousSalt)
+		automaticReplyConfig.Store(previousConfig)
 	})
 
 	bot := &recordingBot{}
@@ -59,11 +58,10 @@ func TestHandleRecordsSuccessfulAutomaticReply(t *testing.T) {
 func TestDirectCommandIsNotRecordedAsAutomaticReply(t *testing.T) {
 	resetMessageGuards(t)
 	previousBot := Bot
-	previousRecorder := automaticReplyRecorder
-	previousSalt := automaticReplyHashSalt
+	previousConfig := automaticReplyConfig.Load()
 	t.Cleanup(func() {
 		Bot = previousBot
-		SetAutomaticReplyRecorder(previousRecorder, previousSalt)
+		automaticReplyConfig.Store(previousConfig)
 	})
 
 	bot := &recordingBot{}

@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/sxyazi/bendan/platform"
 )
 
 func Actions(ctx context.Context, message *platform.Message) bool {
+	if !strings.HasPrefix(message.Text, "//actions") {
+		return false
+	}
 	params := strings.Fields(message.Text)
 	if len(params) == 0 || params[0] != "//actions" {
 		return false
@@ -21,59 +25,60 @@ func Actions(ctx context.Context, message *platform.Message) bool {
 		return true
 	}
 
-	if len(params) == 1 {
+	switch {
+	case len(params) == 1:
 		path, updated, zh, latin := actionLexiconStatus()
 		replyText(ctx, message, fmt.Sprintf("动作词表\n路径：%s\n中文动作：%d\n英文别名：%d\n加载时间：%s", path, zh, latin, updated.Format("2006-01-02 15:04:05")))
-		return true
-	}
-	if len(params) == 2 && params[1] == "list" {
+	case len(params) == 2 && params[1] == "list":
 		lexicon := actionLexiconSnapshot()
-		replyText(ctx, message, fmt.Sprintf("中文：%s\n英文：%s", strings.Join(sortedKeys(lexicon.Chinese), "、"), strings.Join(sortedKeys(lexicon.Latin), "、")))
-		return true
-	}
-	if len(params) == 2 && params[1] == "reload" {
+		replyText(ctx, message, fmt.Sprintf("中文：%s\n英文：%s",
+			strings.Join(slices.Sorted(maps.Keys(lexicon.Chinese)), "、"),
+			strings.Join(slices.Sorted(maps.Keys(lexicon.Latin)), "、")))
+	case len(params) == 2 && params[1] == "reload":
 		if err := LoadActionLexicon(actionLexiconPath()); err != nil {
 			replyText(ctx, message, "词表重载失败："+err.Error())
-			return true
+		} else {
+			zh, latin := actionLexiconCounts()
+			replyText(ctx, message, fmt.Sprintf("词表已重载：中文 %d，英文 %d", zh, latin))
 		}
-		zh, latin := actionLexiconCounts()
-		replyText(ctx, message, fmt.Sprintf("词表已重载：中文 %d，英文 %d", zh, latin))
-		return true
-	}
-	if len(params) >= 5 && params[1] == "add" {
+	case len(params) >= 5 && params[1] == "add":
 		kind, action, display := params[2], params[3], strings.Join(params[4:], " ")
 		if err := updateActionLexicon(kind, action, display); err != nil {
 			replyText(ctx, message, "添加动作失败："+err.Error())
-			return true
+		} else {
+			replyText(ctx, message, fmt.Sprintf("已添加 %s 动作：%s -> %s", kind, action, display))
 		}
-		replyText(ctx, message, fmt.Sprintf("已添加 %s 动作：%s -> %s", kind, action, display))
-		return true
-	}
-	if len(params) == 4 && params[1] == "remove" {
+	case len(params) == 4 && params[1] == "remove":
 		kind, action := params[2], params[3]
 		if err := removeActionLexiconEntry(kind, action); err != nil {
 			replyText(ctx, message, "删除动作失败："+err.Error())
-			return true
+		} else {
+			replyText(ctx, message, fmt.Sprintf("已删除 %s 动作：%s", kind, action))
 		}
-		replyText(ctx, message, fmt.Sprintf("已删除 %s 动作：%s", kind, action))
-		return true
+	default:
+		replyText(ctx, message, "用法：//actions [list|reload]；//actions add <zh|latin> <动作> <输出>；//actions remove <zh|latin> <动作>")
 	}
-	replyText(ctx, message, "用法：//actions [list|reload]；//actions add <zh|latin> <动作> <输出>；//actions remove <zh|latin> <动作>")
 	return true
 }
 
 func updateActionLexicon(kind, action, display string) error {
-	lexicon := clonedActionLexicon(actionLexiconSnapshot())
+	actionWriteMu.Lock()
+	defer actionWriteMu.Unlock()
+
+	lexicon := cloneActionLexicon(actionLexiconSnapshot())
 	values, err := actionLexiconEntries(&lexicon, kind)
 	if err != nil {
 		return err
 	}
 	values[action] = display
-	return saveActionLexicon(lexicon)
+	return saveActionLexiconLocked(lexicon)
 }
 
 func removeActionLexiconEntry(kind, action string) error {
-	lexicon := clonedActionLexicon(actionLexiconSnapshot())
+	actionWriteMu.Lock()
+	defer actionWriteMu.Unlock()
+
+	lexicon := cloneActionLexicon(actionLexiconSnapshot())
 	values, err := actionLexiconEntries(&lexicon, kind)
 	if err != nil {
 		return err
@@ -85,22 +90,14 @@ func removeActionLexiconEntry(kind, action string) error {
 	if err := lexicon.validate(); err != nil {
 		return err
 	}
-	return saveActionLexicon(lexicon)
+	return saveActionLexiconLocked(lexicon)
 }
 
-func clonedActionLexicon(source actionLexicon) actionLexicon {
+func cloneActionLexicon(source actionLexicon) actionLexicon {
 	return actionLexicon{
-		Chinese: cloneActionEntries(source.Chinese),
-		Latin:   cloneActionEntries(source.Latin),
+		Chinese: maps.Clone(source.Chinese),
+		Latin:   maps.Clone(source.Latin),
 	}
-}
-
-func cloneActionEntries(source map[string]string) map[string]string {
-	result := make(map[string]string, len(source))
-	for action, display := range source {
-		result[action] = display
-	}
-	return result
 }
 
 func actionLexiconEntries(lexicon *actionLexicon, kind string) (map[string]string, error) {
@@ -120,7 +117,7 @@ func actionLexiconEntries(lexicon *actionLexicon, kind string) (map[string]strin
 	}
 }
 
-func saveActionLexicon(lexicon actionLexicon) error {
+func saveActionLexiconLocked(lexicon actionLexicon) error {
 	if err := lexicon.validate(); err != nil {
 		return err
 	}
@@ -131,8 +128,7 @@ func saveActionLexicon(lexicon actionLexicon) error {
 	}
 	data = append(data, '\n')
 
-	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".actions-*.json")
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".actions-*.json")
 	if err != nil {
 		return fmt.Errorf("创建临时词表: %w", err)
 	}
@@ -152,13 +148,4 @@ func saveActionLexicon(lexicon actionLexicon) error {
 		return fmt.Errorf("重载已保存词表: %w", err)
 	}
 	return nil
-}
-
-func sortedKeys(values map[string]string) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }

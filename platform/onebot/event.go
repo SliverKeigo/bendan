@@ -4,6 +4,7 @@ package onebot
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/sxyazi/bendan/platform"
@@ -27,28 +28,46 @@ type Event struct {
 	ReplyTo     *Event  `json:"reply_to"`
 }
 
-// Message preserves text segments while tolerating NapCat's string or array wire format.
+// Message preserves text and media segments while tolerating NapCat's string or array wire format.
 type Message struct {
-	Text      string
-	Mentions  []platform.User
-	ReplyID   string
-	Segmented bool
+	Text                string
+	Mentions            []platform.User
+	ReplyID             string
+	Segments            []platform.MediaSegment
+	HasUnsupportedMedia bool
+	Segmented           bool
+}
+
+func hasUnsupportedCQ(s string) bool {
+	if !strings.Contains(s, "[CQ:") {
+		return false
+	}
+	for _, prefix := range [...]string{"[CQ:xml", "[CQ:json", "[CQ:video", "[CQ:record", "[CQ:share", "[CQ:forward", "[CQ:file"} {
+		if strings.Contains(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Message) UnmarshalJSON(data []byte) error {
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
 		m.Text = text
+		m.HasUnsupportedMedia = hasUnsupportedCQ(text)
 		return nil
 	}
 
 	var segments []struct {
 		Type string `json:"type"`
 		Data struct {
-			Text string `json:"text"`
-			QQ   string `json:"qq"`
-			Name string `json:"name"`
-			ID   string `json:"id"`
+			Text       string `json:"text"`
+			QQ         string `json:"qq"`
+			Name       string `json:"name"`
+			ID         string `json:"id"`
+			File       string `json:"file"`
+			FileUnique string `json:"file_unique"`
+			URL        string `json:"url"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &segments); err != nil {
@@ -59,11 +78,19 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	m.Text = ""
 	m.Mentions = nil
 	m.ReplyID = ""
+	m.Segments = nil
+	m.HasUnsupportedMedia = false
 	var textBuilder strings.Builder
 	for _, segment := range segments {
 		switch segment.Type {
 		case "text":
 			textBuilder.WriteString(segment.Data.Text)
+			if segment.Data.Text != "" {
+				m.Segments = append(m.Segments, platform.MediaSegment{
+					Kind: "text",
+					Text: segment.Data.Text,
+				})
+			}
 		case "at":
 			if segment.Data.QQ == "all" {
 				continue
@@ -76,6 +103,22 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 			m.Mentions = append(m.Mentions, platform.User{ID: segment.Data.QQ, DisplayName: name})
 		case "reply":
 			m.ReplyID = segment.Data.ID
+		case "face":
+			if id := strings.TrimSpace(segment.Data.ID); id != "" {
+				m.Segments = append(m.Segments, platform.MediaSegment{
+					Kind:   "face",
+					FaceID: id,
+				})
+			}
+		case "image":
+			m.Segments = append(m.Segments, platform.MediaSegment{
+				Kind:       "image",
+				File:       strings.TrimSpace(segment.Data.File),
+				FileUnique: strings.TrimSpace(segment.Data.FileUnique),
+				URL:        strings.TrimSpace(segment.Data.URL),
+			})
+		case "xml", "json", "video", "record", "share", "forward", "file", "music", "node":
+			m.HasUnsupportedMedia = true
 		}
 	}
 	m.Text = strings.TrimSpace(textBuilder.String())
@@ -87,6 +130,7 @@ type Sender struct {
 	UserID   int64  `json:"user_id"`
 	Nickname string `json:"nickname"`
 	Card     string `json:"card"`
+	Role     string `json:"role"`
 }
 
 // IsMessage reports whether this is a message event handled by Bendan.
@@ -114,22 +158,27 @@ func (e Event) ToPlatformMessage() *platform.Message {
 	}
 
 	text := e.Message.Text
+	unsupported := e.Message.HasUnsupportedMedia
 	if !e.Message.Segmented && text == "" {
 		text = e.RawMessage
+		unsupported = unsupported || hasUnsupportedCQ(text)
 	}
 
 	return &platform.Message{
-		ID:       fmt.Sprintf("%d", e.MessageID),
-		Chat:     platform.Chat{ID: fmt.Sprintf("%d", chatID), Name: chatName, Kind: chatKind},
-		Sender:   e.Sender.toPlatformUser(userID),
-		Text:     text,
-		Mentions: e.Message.Mentions,
-		ReplyTo:  e.replyMessage(),
-		IsBot:    e.UserID == e.SelfID,
+		ID:                  strconv.FormatInt(e.MessageID, 10),
+		Chat:                platform.Chat{ID: strconv.FormatInt(chatID, 10), Name: chatName, Kind: chatKind},
+		Sender:              e.Sender.toPlatformUser(userID),
+		Text:                text,
+		Mentions:            e.Message.Mentions,
+		ReplyTo:             e.replyMessage(chatID),
+		Segments:            e.Message.Segments,
+		HasUnsupportedMedia: unsupported,
+		Timestamp:           e.Time,
+		IsBot:               e.SelfID != 0 && userID == e.SelfID,
 	}
 }
 
-func (e Event) replyMessage() *platform.Message {
+func (e Event) replyMessage(chatID int64) *platform.Message {
 	if e.Reply != nil {
 		return e.Reply.ToPlatformMessage()
 	}
@@ -139,7 +188,7 @@ func (e Event) replyMessage() *platform.Message {
 	if e.Message.ReplyID != "" {
 		return &platform.Message{
 			ID:     e.Message.ReplyID,
-			Chat:   platform.Chat{ID: fmt.Sprintf("%d", e.GroupID), Kind: e.MessageType},
+			Chat:   platform.Chat{ID: strconv.FormatInt(chatID, 10), Kind: e.MessageType},
 			Sender: platform.User{},
 		}
 	}
@@ -151,5 +200,9 @@ func (s Sender) toPlatformUser(userID int64) platform.User {
 	if name == "" {
 		name = s.Nickname
 	}
-	return platform.User{ID: fmt.Sprintf("%d", userID), DisplayName: name}
+	return platform.User{
+		ID:          strconv.FormatInt(userID, 10),
+		DisplayName: name,
+		Role:        s.Role,
+	}
 }

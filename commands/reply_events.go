@@ -1,14 +1,10 @@
 package commands
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
-
-	"github.com/sxyazi/bendan/platform"
+	"sync/atomic"
 )
-
-type automaticReplyHandlerContextKey struct{}
 
 // AutomaticReplyEvent is the privacy-preserving record written after an
 // automatic reply has been sent successfully.
@@ -28,39 +24,46 @@ type AutomaticReplyRecorder interface {
 	Record(AutomaticReplyEvent)
 }
 
-var automaticReplyRecorder AutomaticReplyRecorder
-var automaticReplyHashSalt string
-
-// SetAutomaticReplyRecorder configures automatic-reply persistence. Passing
-// nil disables it. Raw chat and sender IDs are never handed to the recorder.
-func SetAutomaticReplyRecorder(recorder AutomaticReplyRecorder, hashSalt string) {
-	automaticReplyRecorder = recorder
-	automaticReplyHashSalt = hashSalt
+type replyRecorderConfig struct {
+	recorder AutomaticReplyRecorder
+	salt     string
 }
 
-func recordAutomaticReply(ctx context.Context, input *platform.Message, replyText, delivery string) {
-	recorder := automaticReplyRecorder
-	handler, automatic := ctx.Value(automaticReplyHandlerContextKey{}).(string)
-	if !automatic || handler == "" || recorder == nil || input == nil {
+var automaticReplyConfig atomic.Pointer[replyRecorderConfig]
+
+// SetAutomaticReplyRecorder configures automatic-reply persistence safely across
+// goroutines. Passing nil disables it. Raw chat and sender IDs are never handed
+// to the recorder.
+func SetAutomaticReplyRecorder(recorder AutomaticReplyRecorder, hashSalt string) {
+	if recorder == nil {
+		automaticReplyConfig.Store(nil)
+		return
+	}
+	automaticReplyConfig.Store(&replyRecorderConfig{recorder: recorder, salt: hashSalt})
+}
+
+func recordAutomaticReply(state *automaticReplyContext, replyText, delivery string) {
+	cfg := automaticReplyConfig.Load()
+	if state == nil || state.handler == "" || state.message == nil || cfg == nil || cfg.recorder == nil {
 		return
 	}
 
-	event := AutomaticReplyEvent{
-		Handler:    handler,
+	input := state.message
+	cfg.recorder.Record(AutomaticReplyEvent{
+		Handler:    state.handler,
 		ChatKind:   input.Chat.Kind,
-		ChatHash:   hashIdentifier("chat", input.Chat.ID),
-		SenderHash: hashIdentifier("sender", input.Sender.ID),
+		ChatHash:   hashIdentifier(cfg.salt, "chat", input.Chat.ID),
+		SenderHash: hashIdentifier(cfg.salt, "sender", input.Sender.ID),
 		InputText:  input.Content(),
 		ReplyText:  replyText,
 		Delivery:   delivery,
-	}
-	recorder.Record(event)
+	})
 }
 
-func hashIdentifier(kind, value string) string {
+func hashIdentifier(salt, kind, value string) string {
 	if value == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(automaticReplyHashSalt + "\x00" + kind + "\x00" + value))
+	sum := sha256.Sum256([]byte(salt + "\x00" + kind + "\x00" + value))
 	return hex.EncodeToString(sum[:])
 }

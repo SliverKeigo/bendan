@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sxyazi/bendan/commands"
+	"github.com/sxyazi/bendan/learning"
 	"github.com/sxyazi/bendan/platform/onebot"
 	"github.com/sxyazi/bendan/storage/eventstore"
 	"github.com/sxyazi/bendan/utils"
@@ -36,8 +37,43 @@ func main() {
 			go store.Run(ctx)
 			log.Printf("automatic reply event storage enabled")
 		}
+
+		lcStore, err := learning.NewPostgresStore(ctx, databaseURL)
+		if err != nil {
+			log.Printf("group chat learning disabled error=%v", err)
+		} else {
+			defer lcStore.Close()
+			mediaDir := utils.Config("learning_media_dir")
+			if mediaDir == "" {
+				mediaDir = "./data/learning_media"
+			}
+			mediaStore, mediaErr := learning.NewMediaStore(mediaDir)
+			if mediaErr != nil {
+				log.Printf("learning meme media cache disabled dir=%q error=%v", mediaDir, mediaErr)
+			}
+			tok, tokErr := learning.NewTokenizer(nil)
+			if tokErr != nil {
+				log.Printf("learning gse tokenizer failed error=%v", tokErr)
+			} else {
+				engine, engErr := learning.NewEngine(ctx, lcStore, mediaStore, tok, commands.IsHushed)
+				if engErr != nil {
+					log.Printf("group chat learning init failed error=%v", engErr)
+				} else {
+					commands.SetLearningEngine(engine)
+					go engine.RunBackground(ctx, bot)
+					log.Printf("group chat learning enabled media_dir=%q", mediaStore.Dir())
+
+					go learning.StartWebServer(ctx, engine, bot, learning.WebConfig{
+						Addr:     utils.Config("learning_web_addr"),
+						Username: utils.Config("learning_web_username"),
+						Password: utils.Config("learning_web_password"),
+						Secret:   utils.Config("learning_web_secret"),
+					})
+				}
+			}
+		}
 	} else {
-		log.Printf("automatic reply event storage disabled reason=database_url_empty")
+		log.Printf("automatic reply event storage and group chat learning disabled reason=database_url_empty")
 	}
 
 	lexiconPath, _, zh, latin := commands.ActionLexiconStatus()

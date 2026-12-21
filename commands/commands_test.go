@@ -573,6 +573,7 @@ func TestHandleMeUsesPlatformBot(t *testing.T) {
 }
 
 func TestHandleWhoamiUsesQQIdentifiers(t *testing.T) {
+	resetMessageGuards(t)
 	bot := &recordingBot{identity: platform.User{ID: "99"}}
 	withTestBot(t, bot)
 

@@ -91,14 +91,21 @@ func (n *Node) Eval(code string) []string {
 	}
 
 	// Set up the request
-	req, err := http.Post("https://onecompiler.com/api/code/exec", "application/json", bytes.NewReader(b))
+	req, err := http.NewRequest(http.MethodPost, "https://onecompiler.com/api/code/exec", bytes.NewReader(b))
 	if err != nil {
 		return []string{"Error: " + err.Error()}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1321.0")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", evalUserAgent)
+
+	resp, err := evalHTTPClient.Do(req)
+	if err != nil {
+		return []string{"Error: " + err.Error()}
+	}
+	defer resp.Body.Close()
 
 	// Read the response
-	b, err = io.ReadAll(req.Body)
+	b, err = io.ReadAll(resp.Body)
 	if err != nil {
 		return []string{"Error: " + err.Error()}
 	}
