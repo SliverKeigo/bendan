@@ -20,6 +20,8 @@ const (
 	minSpeakDayMessages  = 30
 	speakTickInterval    = 3 * time.Minute
 	pruneTickInterval    = time.Hour
+	maxLearnPlainRunes   = 150
+	maxLearnLines        = 4
 )
 
 // System replies that must never be learned or treated as bannable corpus items.
@@ -188,11 +190,46 @@ func combineStringSets(a, b []string) map[string]struct{} {
 	return set
 }
 
+func isBotCommandText(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	switch s[0] {
+	case '/', '%', '*', '#':
+		return true
+	case '!', '.':
+		if len(s) >= 2 {
+			c := s[1]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isAllowedCanonical(canonical string, banWords []string) bool {
 	if canonical == "" {
 		return false
 	}
 	if strings.HasPrefix(canonical, "&#91;") && strings.HasSuffix(canonical, "&#93;") {
+		return false
+	}
+	if strings.Contains(canonical, "@@") || strings.Contains(canonical, "-----") {
+		return false
+	}
+	if isBotCommandText(canonical) {
+		return false
+	}
+	if strings.Count(canonical, "\n")+1 > maxLearnLines {
+		return false
+	}
+	plain := canonical
+	if HasMediaTokens(canonical) {
+		plain = stripMediaTokens(canonical)
+	}
+	if utf8.RuneCountInString(plain) > maxLearnPlainRunes {
 		return false
 	}
 	for _, cq := range [...]string{"[CQ:xml", "[CQ:json", "[CQ:at", "[CQ:video", "[CQ:record", "[CQ:share", "[CQ:forward"} {
@@ -237,8 +274,8 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 		return nil, nil
 	}
 
-	// Never learn slash commands.
-	if strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+	// Never learn bot/admin command prefixes.
+	if isBotCommandText(msg.Text) {
 		return nil, nil
 	}
 

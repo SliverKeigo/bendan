@@ -512,7 +512,7 @@ func TestWebUIAuthConfigBanMediaAndSecurity(t *testing.T) {
 		t.Fatalf("delete blacklist status=%d", rr.Code)
 	}
 
-	// 8. Authenticated media endpoint serves exact cached PNG and rejects invalid IDs.
+	// Authenticated media endpoint serves exact cached PNG and rejects invalid IDs.
 	rr = authedReq(http.MethodGet, "/learning/api/media/"+mediaID, "")
 	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), pngBytes) {
 		t.Fatalf("GET media status=%d len=%d", rr.Code, rr.Body.Len())
@@ -520,5 +520,81 @@ func TestWebUIAuthConfigBanMediaAndSecurity(t *testing.T) {
 	rr = authedReq(http.MethodGet, "/learning/api/media/invalid_id", "")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("invalid media id status=%d, want 400", rr.Code)
+	}
+}
+
+func TestNoiseAndMentionPollutionFilters(t *testing.T) {
+	// 1. Mention stripping removes leading/repeated @/@@ tokens but keeps real text & emails.
+	mentionCases := []struct {
+		in   string
+		want string
+	}{
+		{"@@WuWa_MT9985.skill @@WuWa_MT9985.skill 看过了", "看过了"},
+		{"@@WuWa_MT9985.skill @", ""},
+		{"@Alice 你好呀", "你好呀"},
+		{"联系 dev@example.com 看看", "联系 dev@example.com 看看"},
+		{"正常消息无艾特", "正常消息无艾特"},
+	}
+	for _, tc := range mentionCases {
+		if got := stripMentionText(tc.in); got != tc.want {
+			t.Fatalf("stripMentionText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Bot command prefixes are blocked while normal human punctuation ("...", "!!!") stays allowed.
+	for _, cmd := range []string{"/status", "%status a", "*info 1", "#help", "!kick 123", ".ping"} {
+		if !isBotCommandText(cmd) {
+			t.Fatalf("isBotCommandText(%q) = false, want true", cmd)
+		}
+	}
+	for _, human := range []string{"...", "!!!", "！哈哈", "今天吃啥", "100%好喝"} {
+		if isBotCommandText(human) {
+			t.Fatalf("isBotCommandText(%q) = true, want false", human)
+		}
+	}
+
+	// 3. Long reports, >4 lines, and "-----" server banners are rejected by Observe.
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, nil, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noiseInputs := []string{
+		"%status a",
+		"*info 1",
+		"-------换边成功-------\n序号1：abc 换边成功",
+		"第1行\n第2行\n第3行\n第4行\n第5行",
+		strings.Repeat("很长的服务器日志内容", 20),
+		"@@WuWa_MT9985.skill @",
+	}
+	for i, text := range noiseInputs {
+		obs, err := engine.Observe(ctx, &platform.Message{
+			ID:     "noise-" + strconv.Itoa(i),
+			Chat:   platform.Chat{ID: "g1", Kind: "group"},
+			Sender: platform.User{ID: "u1"},
+			Text:   text,
+		}, "bot", false)
+		if err != nil || obs != nil {
+			t.Fatalf("noise input %q should be ignored, got obs=%#v err=%v", text, obs, err)
+		}
+	}
+
+	// 4. Mention-prefixed human message keeps only the clean body without leaking @@ into keywords!
+	obs, err := engine.Observe(ctx, &platform.Message{
+		ID:     "clean-mention-1",
+		Chat:   platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u2"},
+		Text:   "@@WuWa_MT9985.skill @@WuWa_MT9985.skill 这个饰品强度咋样",
+	}, "bot", false)
+	if err != nil || obs == nil {
+		t.Fatalf("expected clean body to be observed, got obs=%#v err=%v", obs, err)
+	}
+	if strings.Contains(obs.Message.Canonical, "WuWa") || strings.Contains(obs.Message.Keywords, "wuwa") || strings.Contains(obs.Message.Canonical, "@") {
+		t.Fatalf("mention leaked into observed message: %#v", obs.Message)
 	}
 }

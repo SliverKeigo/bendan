@@ -266,6 +266,38 @@ func (m *MediaStore) Count() int {
 	return count
 }
 
+// stripMentionText removes whitespace-bounded @mention / @@mention tokens that
+// QQ/NapCat sometimes embeds in text segments, while preserving mid-word '@'
+// characters such as email addresses.
+func stripMentionText(s string) string {
+	if !strings.ContainsRune(s, '@') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	i := 0
+	atBoundary := true
+	for i < len(s) {
+		b := s[i]
+		if atBoundary && b == '@' {
+			// Skip until next ASCII/Unicode whitespace.
+			for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+				i++
+			}
+			// Skip trailing horizontal spaces immediately following the mention token.
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			atBoundary = true
+			continue
+		}
+		out.WriteByte(b)
+		atBoundary = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+		i++
+	}
+	return strings.TrimSpace(out.String())
+}
+
 // BuildCanonical converts a platform.Message into a stable canonical representation
 // (mixing plain text, [face:<id>], and locally-cached [meme:<hash>.<ext>]), along
 // with plainText and whether the message is pure text.
@@ -275,7 +307,7 @@ func BuildCanonical(ctx context.Context, msg *platform.Message, media *MediaStor
 	}
 
 	if len(msg.Segments) == 0 {
-		text := strings.TrimSpace(msg.Text)
+		text := stripMentionText(strings.TrimSpace(msg.Text))
 		if text == "" {
 			return "", "", false, false
 		}
@@ -288,8 +320,17 @@ func BuildCanonical(ctx context.Context, msg *platform.Message, media *MediaStor
 	for _, seg := range msg.Segments {
 		switch seg.Kind {
 		case "text":
-			canonBuf.WriteString(seg.Text)
-			plainBuf.WriteString(seg.Text)
+			cleaned := stripMentionText(seg.Text)
+			if cleaned != "" {
+				if canonBuf.Len() > 0 && !strings.HasSuffix(canonBuf.String(), " ") && !strings.HasSuffix(canonBuf.String(), "]") {
+					canonBuf.WriteByte(' ')
+				}
+				if plainBuf.Len() > 0 && !strings.HasSuffix(plainBuf.String(), " ") {
+					plainBuf.WriteByte(' ')
+				}
+				canonBuf.WriteString(cleaned)
+				plainBuf.WriteString(cleaned)
+			}
 		case "face":
 			if seg.FaceID == "" || !isDigits(seg.FaceID) {
 				continue
