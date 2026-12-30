@@ -434,6 +434,41 @@ func (s *PostgresStore) ListGroupAnswersForContext(ctx context.Context, contextI
 	return scanAnswerRows(rows, false)
 }
 
+func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT keywords, SUM(count)::int AS total_hits, MAX(updated_at) AS last_updated
+		FROM bendan_lc_answers
+		WHERE group_id = $1 AND keywords LIKE '[meme:%]'
+		GROUP BY keywords
+		HAVING SUM(count) >= $2
+		ORDER BY total_hits DESC, last_updated DESC, keywords ASC
+		LIMIT $3`, groupID, minTotalHits, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatAnswer
+	for rows.Next() {
+		var kw string
+		var totalHits int
+		var updatedAt int64
+		if err := rows.Scan(&kw, &totalHits, &updatedAt); err != nil {
+			return nil, err
+		}
+		if !isPureMemeCanonical(kw) {
+			continue
+		}
+		out = append(out, ChatAnswer{
+			GroupID:   groupID,
+			Keywords:  kw,
+			Count:     totalHits,
+			UpdatedAt: updatedAt,
+			Messages:  []string{kw},
+		})
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) IsBlacklisted(ctx context.Context, keywords, groupID string) (bool, error) {
 	var globalBan bool
 	var rawGroups []byte

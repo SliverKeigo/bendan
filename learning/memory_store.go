@@ -378,6 +378,55 @@ func (m *MemoryStore) ListGroupAnswersForContext(_ context.Context, contextID in
 	return out, nil
 }
 
+func (m *MemoryStore) ListPopularMemes(_ context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	type agg struct {
+		total     int
+		updatedAt int64
+	}
+	byKey := make(map[string]agg)
+	for _, a := range m.answers {
+		if a.GroupID != groupID || !isPureMemeCanonical(a.Keywords) {
+			continue
+		}
+		cur := byKey[a.Keywords]
+		cur.total += a.Count
+		if a.UpdatedAt > cur.updatedAt {
+			cur.updatedAt = a.UpdatedAt
+		}
+		byKey[a.Keywords] = cur
+	}
+
+	var out []ChatAnswer
+	for kw, st := range byKey {
+		if st.total < minTotalHits {
+			continue
+		}
+		out = append(out, ChatAnswer{
+			GroupID:   groupID,
+			Keywords:  kw,
+			Count:     st.total,
+			UpdatedAt: st.updatedAt,
+			Messages:  []string{kw},
+		})
+	}
+	slices.SortFunc(out, func(a, b ChatAnswer) int {
+		if c := cmp.Compare(b.Count, a.Count); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.UpdatedAt, a.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Keywords, b.Keywords)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) IsBlacklisted(_ context.Context, keywords, groupID string) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

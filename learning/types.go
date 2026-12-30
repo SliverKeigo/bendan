@@ -234,6 +234,7 @@ type Store interface {
 	ListCandidateAnswers(ctx context.Context, contextID int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error)
 	ListSpeakContexts(ctx context.Context, minCount, limit int) ([]ChatContext, error)
 	ListGroupAnswersForContext(ctx context.Context, contextID int64, groupID string, minCount int) ([]ChatAnswer, error)
+	ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error)
 
 	IsBlacklisted(ctx context.Context, keywords, groupID string) (bool, error)
 	BanKeywords(ctx context.Context, keywords, groupID string, forceGlobal bool, nowUnix int64) (globalPromoted bool, err error)

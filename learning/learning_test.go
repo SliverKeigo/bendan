@@ -598,3 +598,196 @@ func TestNoiseAndMentionPollutionFilters(t *testing.T) {
 		t.Fatalf("mention leaked into observed message: %#v", obs.Message)
 	}
 }
+
+func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	media, err := NewMediaStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, media, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	saveMeme := func(r, g, b uint8, tag string) string {
+		id, err := media.SaveBytes(makeTestPNG(t, r, g, b), tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "[meme:" + id + "]"
+	}
+	memeA := saveMeme(10, 20, 30, "m-a")
+	memeB := saveMeme(40, 50, 60, "m-b")
+	memeC := saveMeme(70, 80, 90, "m-c")
+	memeD := saveMeme(100, 110, 120, "m-d")
+
+	baseTime := time.Date(2026, 12, 30, 10, 0, 0, 0, time.Local)
+	now := baseTime
+	engine.now = func() time.Time { return now }
+
+	// 1. Pure meme repeat triggers after 2 distinct users (while text still requires 3).
+	gRepeat := "g-repeat"
+	rcfg := engine.GroupConfig(ctx, gRepeat)
+	rcfg.BreakProbability = 0
+	_ = engine.UpdateGroupConfig(ctx, rcfg)
+
+	saveChat := func(gid, uid, msgID, canonical string, isPureText bool, ts int64) *Observation {
+		plain := ""
+		if isPureText {
+			plain = canonical
+		}
+		_ = store.SaveMessage(ctx, ChatMessage{
+			GroupID: gid, UserID: uid, MessageID: msgID,
+			Canonical: canonical, PlainText: plain, Keywords: canonical,
+			IsPureText: isPureText, Timestamp: ts,
+		})
+		return &Observation{
+			Message: ChatMessage{
+				GroupID: gid, UserID: uid, MessageID: msgID,
+				Canonical: canonical, PlainText: plain, Keywords: canonical,
+				IsPureText: isPureText, Timestamp: ts,
+			},
+			GlobalCfg: engine.GlobalConfig(),
+			GroupCfg:  engine.GroupConfig(ctx, gid),
+			IsRepeat:  true,
+		}
+	}
+
+	// Same user twice -> must NOT repeat.
+	saveChat(gRepeat, "u1", "mr1", memeA, false, baseTime.Unix())
+	obsSame := saveChat(gRepeat, "u1", "mr2", memeA, false, baseTime.Unix()+1)
+	if _, _, ok := engine.DecideRepeat(ctx, obsSame, "bot"); ok {
+		t.Fatal("same user sending same meme twice must not trigger repeat")
+	}
+	// Second distinct user -> MUST repeat memeA at threshold=2.
+	obsOther := saveChat(gRepeat, "u2", "mr3", memeA, false, baseTime.Unix()+2)
+	rep, handler, ok := engine.DecideRepeat(ctx, obsOther, "bot")
+	if !ok || rep != memeA || handler != "learning_repeat" {
+		t.Fatalf("pure meme 2-user repeat = (%q, %q, %v), want (%q, learning_repeat, true)", rep, handler, ok, memeA)
+	}
+	// Pure text with only 2 distinct users must NOT repeat under default RepeatThreshold=3.
+	saveChat(gRepeat, "u1", "tr1", "文字复读测试", true, baseTime.Unix()+10)
+	obsText2 := saveChat(gRepeat, "u2", "tr2", "文字复读测试", true, baseTime.Unix()+11)
+	if _, _, ok := engine.DecideRepeat(ctx, obsText2, "bot"); ok {
+		t.Fatal("pure text with 2 messages must still respect RepeatThreshold=3")
+	}
+
+	// 2. Meme battle fallback in DecideReply without @bot (dispersed count=1 pairs).
+	gBattle := "g-battle"
+	for i := 0; i < memePopularMinHits; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "上文-"+strconv.Itoa(i), memeB, gBattle, memeB, baseTime.Unix()+int64(i), 6, MaxAnswerVariants)
+	}
+	// Low-frequency memeC (only 1 hit total) must not enter popular pool.
+	_, _ = store.UpsertLearningPair(ctx, "偶发上文", memeC, gBattle, memeC, baseTime.Unix(), 6, MaxAnswerVariants)
+
+	memeObs := &Observation{
+		Message: ChatMessage{
+			GroupID: gBattle, UserID: "u1", Canonical: memeA, Keywords: memeA,
+			IsPureText: false, Timestamp: baseTime.Unix() + 20,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, gBattle),
+		TargetsBot: false,
+	}
+
+	gotReply := ""
+	for i := 0; i < 80; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			gotReply = reply
+			break
+		}
+	}
+	if gotReply != memeB {
+		t.Fatalf("meme battle reply = %q, want popular %q", gotReply, memeB)
+	}
+
+	// Immediately calling again within cooldown must NOT reply.
+	for i := 0; i < 40; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			t.Fatalf("meme battle replied during cooldown: %q", reply)
+		}
+	}
+
+	// Teach memeD as popular AND paired with memeA -> paired popular meme must be preferred.
+	_, _ = store.UpsertLearningPair(ctx, memeA, memeD, gBattle, memeD, baseTime.Unix()+30, 6, MaxAnswerVariants)
+	for i := 0; i < memePopularMinHits-1; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "其他上文-"+strconv.Itoa(i), memeD, gBattle, memeD, baseTime.Unix()+31+int64(i), 6, MaxAnswerVariants)
+	}
+	now = baseTime.Add((memeReplyCooldownSec + 5) * time.Second)
+
+	gotPaired := ""
+	for i := 0; i < 80; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			gotPaired = reply
+			break
+		}
+	}
+	if gotPaired != memeD {
+		t.Fatalf("paired popular meme reply = %q, want %q", gotPaired, memeD)
+	}
+
+	// Banning memeD must fall back to unbanned memeB after cooldown expires.
+	_, _ = engine.BanKeyword(ctx, memeD, gBattle, false)
+	now = now.Add((memeReplyCooldownSec + 5) * time.Second)
+	gotAfterBan := ""
+	for i := 0; i < 80; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			gotAfterBan = reply
+			break
+		}
+	}
+	if gotAfterBan != memeB {
+		t.Fatalf("post-ban meme reply = %q, want %q", gotAfterBan, memeB)
+	}
+
+	// 3. Proactive PlanSpeak can warm up with popular memes even when no text pair reaches threshold=4.
+	gSpeak := "g-speak"
+	for i := 0; i < minSpeakDayMessages; i++ {
+		_ = store.SaveMessage(ctx, ChatMessage{
+			GroupID: gSpeak, UserID: "u1", MessageID: "sm-" + strconv.Itoa(i),
+			Canonical: "聊天消息测试", PlainText: "聊天消息测试", Keywords: "聊天消息测试",
+			IsPureText: true, Timestamp: baseTime.Unix() + int64(i),
+		})
+	}
+	for i := 0; i < memePopularMinHits; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "暖场图上文-"+strconv.Itoa(i), memeB, gSpeak, memeB, baseTime.Unix()+int64(i), 6, MaxAnswerVariants)
+	}
+	now = baseTime.Add(10 * time.Minute)
+
+	gid, msgs, _, ok := engine.PlanSpeak(ctx, "bot")
+	if !ok || gid != gSpeak || len(msgs) != 1 || msgs[0] != memeB {
+		t.Fatalf("meme-only PlanSpeak = (%q, %#v, %v), want (%q, [%q], true)", gid, msgs, ok, gSpeak, memeB)
+	}
+
+	// When text warm-up pairs also exist, PlanSpeak produces both text and meme warm-ups.
+	for i := 0; i < 4; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "文字暖场上文", "大家下午好呀", gSpeak, "大家下午好呀", baseTime.Unix(), 6, MaxAnswerVariants)
+	}
+	sawMeme, sawText := false, false
+	for i := 0; i < 80; i++ {
+		_, planMsgs, _, ok := engine.PlanSpeak(ctx, "bot")
+		if !ok {
+			t.Fatal("PlanSpeak unexpectedly returned ok=false")
+		}
+		for _, m := range planMsgs {
+			if m == memeB {
+				sawMeme = true
+			}
+			if m == "大家下午好呀" {
+				sawText = true
+			}
+		}
+		if sawMeme && sawText {
+			break
+		}
+	}
+	if !sawMeme || !sawText {
+		t.Fatalf("PlanSpeak diversity failed: sawMeme=%v sawText=%v", sawMeme, sawText)
+	}
+}
