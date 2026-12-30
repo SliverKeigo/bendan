@@ -11,7 +11,7 @@ import (
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -283,22 +283,41 @@ func (m *MediaStore) LoadMedia(mediaID string) ([]byte, string, error) {
 	return data, mimeForMediaID(mediaID), nil
 }
 
+// EncodeImageForAI returns base64 image bytes suitable for OCR and vision models.
+// Animated GIFs are converted to a single static PNG frame for model compatibility.
+func EncodeImageForAI(data []byte, mediaID string) string {
+	if strings.HasSuffix(mediaID, ".gif") {
+		if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, img); err == nil {
+				return base64.StdEncoding.EncodeToString(buf.Bytes())
+			}
+		}
+	}
+	return base64.StdEncoding.EncodeToString(data)
+}
+
 // Count returns the number of cached meme files in the media directory.
 func (m *MediaStore) Count() int {
+	return len(m.ListMediaIDs())
+}
+
+// ListMediaIDs returns all valid cached meme filenames currently on disk.
+func (m *MediaStore) ListMediaIDs() []string {
 	if m == nil {
-		return 0
+		return nil
 	}
 	entries, err := os.ReadDir(m.dir)
 	if err != nil {
-		return 0
+		return nil
 	}
-	count := 0
+	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() && IsValidMediaID(e.Name()) {
-			count++
+			out = append(out, e.Name())
 		}
 	}
-	return count
+	return out
 }
 
 // stripMentionText removes whitespace-bounded @mention / @@mention tokens that

@@ -431,9 +431,9 @@ func scanAnswerRows(rows pgx.Rows, withContextKeywords bool) ([]ChatAnswer, erro
 		var rawMsgs []byte
 		var err error
 		if withContextKeywords {
-			err = rows.Scan(&a.ID, &a.ContextID, &a.ContextKeywords, &a.GroupID, &a.Keywords, &a.Count, &a.UpdatedAt, &rawMsgs)
+			err = rows.Scan(&a.ID, &a.ContextID, &a.ContextKeywords, &a.GroupID, &a.Keywords, &a.Count, &a.PosFeedback, &a.NegFeedback, &a.UpdatedAt, &rawMsgs)
 		} else {
-			err = rows.Scan(&a.ID, &a.ContextID, &a.GroupID, &a.Keywords, &a.Count, &a.UpdatedAt, &rawMsgs)
+			err = rows.Scan(&a.ID, &a.ContextID, &a.GroupID, &a.Keywords, &a.Count, &a.PosFeedback, &a.NegFeedback, &a.UpdatedAt, &rawMsgs)
 		}
 		if err != nil {
 			return nil, err
@@ -446,7 +446,7 @@ func scanAnswerRows(rows pgx.Rows, withContextKeywords bool) ([]ChatAnswer, erro
 
 func (s *PostgresStore) ListCandidateAnswers(ctx context.Context, contextID int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.updated_at, a.messages
+		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.pos_feedback, a.neg_feedback, a.updated_at, a.messages
 		FROM bendan_lc_answers a
 		WHERE a.context_id = $1 AND a.count >= $2 AND (
 			a.group_id = $3 OR (
@@ -467,7 +467,7 @@ func (s *PostgresStore) ListCandidateAnswersBatch(ctx context.Context, contextID
 		return nil, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.updated_at, a.messages
+		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.pos_feedback, a.neg_feedback, a.updated_at, a.messages
 		FROM bendan_lc_answers a
 		WHERE a.context_id = ANY($1) AND a.count >= $2 AND (
 			a.group_id = $3 OR (
@@ -506,7 +506,7 @@ func (s *PostgresStore) ListSpeakContexts(ctx context.Context, minCount, limit i
 
 func (s *PostgresStore) ListGroupAnswersForContext(ctx context.Context, contextID int64, groupID string, minCount int) ([]ChatAnswer, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, context_id, group_id, keywords, count, updated_at, messages
+		SELECT id, context_id, group_id, keywords, count, pos_feedback, neg_feedback, updated_at, messages
 		FROM bendan_lc_answers
 		WHERE context_id = $1 AND group_id = $2 AND count >= $3
 		ORDER BY count DESC, updated_at DESC`, contextID, groupID, minCount)
@@ -518,7 +518,10 @@ func (s *PostgresStore) ListGroupAnswersForContext(ctx context.Context, contextI
 
 func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]PopularMeme, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT keywords, SUM(count)::int AS total_hits, MAX(updated_at) AS last_updated
+		SELECT keywords, SUM(count)::int AS total_hits,
+		       COALESCE(SUM(pos_feedback), 0)::double precision AS pos_fb,
+		       COALESCE(SUM(neg_feedback), 0)::double precision AS neg_fb,
+		       MAX(updated_at) AS last_updated
 		FROM bendan_lc_answers
 		WHERE group_id = $1 AND keywords LIKE '[meme:%]'
 		GROUP BY keywords
@@ -533,19 +536,111 @@ func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, mi
 	for rows.Next() {
 		var kw string
 		var totalHits int
+		var posFB, negFB float64
 		var updatedAt int64
-		if err := rows.Scan(&kw, &totalHits, &updatedAt); err != nil {
+		if err := rows.Scan(&kw, &totalHits, &posFB, &negFB, &updatedAt); err != nil {
 			return nil, err
 		}
 		if !isPureMemeCanonical(kw) {
 			continue
 		}
 		out = append(out, PopularMeme{
-			GroupID:   groupID,
-			Keywords:  kw,
-			Count:     totalHits,
-			UpdatedAt: updatedAt,
+			GroupID:     groupID,
+			Keywords:    kw,
+			Count:       totalHits,
+			PosFeedback: posFB,
+			NegFeedback: negFB,
+			UpdatedAt:   updatedAt,
 		})
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) RecordAnswerFeedback(ctx context.Context, groupID, answerKeywords, answerCanonical string, posDelta, negDelta float64) error {
+	if groupID == "" || (answerKeywords == "" && answerCanonical == "") || (posDelta == 0 && negDelta == 0) {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE bendan_lc_answers
+		SET pos_feedback = pos_feedback + $4,
+		    neg_feedback = neg_feedback + $5
+		WHERE group_id = $1 AND (keywords = $2 OR ($3 <> '' AND messages ? $3))`,
+		groupID, answerKeywords, answerCanonical, posDelta, negDelta)
+	return err
+}
+
+func (s *PostgresStore) UpsertContextEmbedding(ctx context.Context, contextID int64, embedding []float32, nowUnix int64) error {
+	if contextID <= 0 || len(embedding) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO bendan_lc_context_embeddings (context_id, embedding, updated_at)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (context_id) DO UPDATE
+		SET embedding = EXCLUDED.embedding,
+		    updated_at = EXCLUDED.updated_at`,
+		contextID, PackFloat32(embedding), nowUnix)
+	return err
+}
+
+func (s *PostgresStore) ListAllContextEmbeddings(ctx context.Context) ([]ContextEmbedding, error) {
+	rows, err := s.pool.Query(ctx, `SELECT context_id, embedding FROM bendan_lc_context_embeddings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ContextEmbedding
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		if vec := UnpackFloat32(raw); len(vec) > 0 {
+			out = append(out, ContextEmbedding{ContextID: id, Embedding: vec})
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertMediaTag(ctx context.Context, tag MediaTag) error {
+	if tag.MediaID == "" {
+		return nil
+	}
+	tags := tag.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	tagsJSON, _ := json.Marshal(tags)
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO bendan_lc_media_tags (media_id, ocr_text, vlm_desc, tags, embedding, updated_at)
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+		ON CONFLICT (media_id) DO UPDATE
+		SET ocr_text   = CASE WHEN EXCLUDED.ocr_text <> '' THEN EXCLUDED.ocr_text ELSE bendan_lc_media_tags.ocr_text END,
+		    vlm_desc   = CASE WHEN EXCLUDED.vlm_desc <> '' THEN EXCLUDED.vlm_desc ELSE bendan_lc_media_tags.vlm_desc END,
+		    tags       = CASE WHEN jsonb_array_length(EXCLUDED.tags) > 0 THEN EXCLUDED.tags ELSE bendan_lc_media_tags.tags END,
+		    embedding  = CASE WHEN octet_length(EXCLUDED.embedding) > 0 THEN EXCLUDED.embedding ELSE bendan_lc_media_tags.embedding END,
+		    updated_at = EXCLUDED.updated_at`,
+		tag.MediaID, tag.OCRText, tag.VLMDesc, tagsJSON, PackFloat32(tag.Embedding), tag.UpdatedAt)
+	return err
+}
+
+func (s *PostgresStore) ListAllMediaTags(ctx context.Context) ([]MediaTag, error) {
+	rows, err := s.pool.Query(ctx, `SELECT media_id, ocr_text, vlm_desc, tags, embedding, updated_at FROM bendan_lc_media_tags`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MediaTag
+	for rows.Next() {
+		var t MediaTag
+		var rawTags, rawEmb []byte
+		if err := rows.Scan(&t.MediaID, &t.OCRText, &t.VLMDesc, &rawTags, &rawEmb, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(rawTags, &t.Tags)
+		t.Embedding = UnpackFloat32(rawEmb)
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
@@ -761,7 +856,7 @@ func (s *PostgresStore) QueryAnswers(ctx context.Context, contextID int64, group
 		return PageResult[ChatAnswer]{}, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.context_id, c.keywords, a.group_id, a.keywords, a.count, a.updated_at, a.messages
+		SELECT a.id, a.context_id, c.keywords, a.group_id, a.keywords, a.count, a.pos_feedback, a.neg_feedback, a.updated_at, a.messages
 		FROM bendan_lc_answers a
 		JOIN bendan_lc_contexts c ON c.id = a.context_id
 		WHERE ($1 = 0 OR a.context_id = $1)
@@ -864,8 +959,8 @@ func (s *PostgresStore) GetAnswerByID(ctx context.Context, id int64) (*ChatAnswe
 	var a ChatAnswer
 	var rawMsgs []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, context_id, group_id, keywords, count, updated_at, messages
-		FROM bendan_lc_answers WHERE id = $1`, id).Scan(&a.ID, &a.ContextID, &a.GroupID, &a.Keywords, &a.Count, &a.UpdatedAt, &rawMsgs)
+		SELECT id, context_id, group_id, keywords, count, pos_feedback, neg_feedback, updated_at, messages
+		FROM bendan_lc_answers WHERE id = $1`, id).Scan(&a.ID, &a.ContextID, &a.GroupID, &a.Keywords, &a.Count, &a.PosFeedback, &a.NegFeedback, &a.UpdatedAt, &rawMsgs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -941,19 +1036,38 @@ CREATE INDEX IF NOT EXISTS idx_bendan_lc_contexts_count_updated
     ON bendan_lc_contexts (count DESC, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS bendan_lc_answers (
-    id         BIGSERIAL PRIMARY KEY,
-    context_id BIGINT NOT NULL REFERENCES bendan_lc_contexts(id) ON DELETE CASCADE,
-    group_id   TEXT NOT NULL,
-    keywords   TEXT NOT NULL,
-    count      INT NOT NULL DEFAULT 1,
-    updated_at BIGINT NOT NULL,
-    messages   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    id           BIGSERIAL PRIMARY KEY,
+    context_id   BIGINT NOT NULL REFERENCES bendan_lc_contexts(id) ON DELETE CASCADE,
+    group_id     TEXT NOT NULL,
+    keywords     TEXT NOT NULL,
+    count        INT NOT NULL DEFAULT 1,
+    pos_feedback DOUBLE PRECISION NOT NULL DEFAULT 0,
+    neg_feedback DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at   BIGINT NOT NULL,
+    messages     JSONB NOT NULL DEFAULT '[]'::jsonb,
     UNIQUE (context_id, group_id, keywords)
 );
+ALTER TABLE bendan_lc_answers ADD COLUMN IF NOT EXISTS pos_feedback DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE bendan_lc_answers ADD COLUMN IF NOT EXISTS neg_feedback DOUBLE PRECISION NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_bendan_lc_answers_ctx_group
     ON bendan_lc_answers (context_id, group_id, count DESC);
 CREATE INDEX IF NOT EXISTS idx_bendan_lc_answers_keywords_group
     ON bendan_lc_answers (keywords, group_id);
+
+CREATE TABLE IF NOT EXISTS bendan_lc_context_embeddings (
+    context_id BIGINT PRIMARY KEY REFERENCES bendan_lc_contexts(id) ON DELETE CASCADE,
+    embedding  BYTEA NOT NULL,
+    updated_at BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bendan_lc_media_tags (
+    media_id   TEXT PRIMARY KEY,
+    ocr_text   TEXT NOT NULL DEFAULT '',
+    vlm_desc   TEXT NOT NULL DEFAULT '',
+    tags       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding  BYTEA NOT NULL DEFAULT ''::bytea,
+    updated_at BIGINT NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS bendan_lc_blacklist (
     id            BIGSERIAL PRIMARY KEY,

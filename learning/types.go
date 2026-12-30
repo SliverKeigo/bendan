@@ -16,13 +16,14 @@ const (
 
 // GlobalConfig stores settings shared across all groups.
 type GlobalConfig struct {
-	TotalEnable         bool     `json:"total_enable"`
-	BanWords            []string `json:"ban_words"`
-	BanUsers            []string `json:"ban_users"`
-	KeywordsSize        int      `json:"keywords_size"`
-	CrossGroupThreshold int      `json:"cross_group_threshold"`
-	LearnMaxCount       int      `json:"learn_max_count"`
-	Dictionary          []string `json:"dictionary"`
+	TotalEnable         bool       `json:"total_enable"`
+	BanWords            []string   `json:"ban_words"`
+	BanUsers            []string   `json:"ban_users"`
+	KeywordsSize        int        `json:"keywords_size"`
+	CrossGroupThreshold int        `json:"cross_group_threshold"`
+	LearnMaxCount       int        `json:"learn_max_count"`
+	Dictionary          []string   `json:"dictionary"`
+	Synonyms            [][]string `json:"synonyms,omitempty"`
 }
 
 // GroupConfig stores per-group learning, repeat, and proactive speaking settings.
@@ -53,6 +54,7 @@ func DefaultGlobalConfig() GlobalConfig {
 		CrossGroupThreshold: 3,
 		LearnMaxCount:       6,
 		Dictionary:          []string{},
+		Synonyms:            [][]string{},
 	}
 }
 
@@ -86,6 +88,9 @@ func (c *GlobalConfig) Normalize() {
 	}
 	if c.Dictionary == nil {
 		c.Dictionary = []string{}
+	}
+	if c.Synonyms == nil {
+		c.Synonyms = [][]string{}
 	}
 	if c.KeywordsSize < 1 {
 		c.KeywordsSize = 3
@@ -176,6 +181,8 @@ type ChatAnswer struct {
 	GroupID         string   `json:"group_id"`
 	Keywords        string   `json:"keywords"`
 	Count           int      `json:"count"`
+	PosFeedback     float64  `json:"pos_feedback,omitempty"`
+	NegFeedback     float64  `json:"neg_feedback,omitempty"`
 	UpdatedAt       int64    `json:"updated_at"`
 	Messages        []string `json:"messages"`
 }
@@ -207,10 +214,29 @@ type GroupStats struct {
 
 // PopularMeme summarizes a group's recurring pure-meme answer aggregated across contexts.
 type PopularMeme struct {
-	GroupID   string
-	Keywords  string
-	Count     int
-	UpdatedAt int64
+	GroupID     string
+	Keywords    string
+	Count       int
+	PosFeedback float64
+	NegFeedback float64
+	UpdatedAt   int64
+}
+
+// ContextEmbedding stores a precomputed dense semantic vector for a ChatContext.
+type ContextEmbedding struct {
+	ContextID int64
+	Embedding []float32
+}
+
+// MediaTag stores OCR text, optional VLM description/tags, and dense semantic
+// embedding for a cached sticker file so text messages can trigger relevant memes.
+type MediaTag struct {
+	MediaID   string    `json:"media_id"`
+	OCRText   string    `json:"ocr_text"`
+	VLMDesc   string    `json:"vlm_desc"`
+	Tags      []string  `json:"tags"`
+	Embedding []float32 `json:"-"`
+	UpdatedAt int64     `json:"updated_at"`
 }
 
 // GroupActivitySummary summarizes a group's recent daily chat volume and speakers
@@ -256,6 +282,12 @@ type Store interface {
 	ListSpeakContexts(ctx context.Context, minCount, limit int) ([]ChatContext, error)
 	ListGroupAnswersForContext(ctx context.Context, contextID int64, groupID string, minCount int) ([]ChatAnswer, error)
 	ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]PopularMeme, error)
+	RecordAnswerFeedback(ctx context.Context, groupID, answerKeywords, answerCanonical string, posDelta, negDelta float64) error
+
+	UpsertContextEmbedding(ctx context.Context, contextID int64, embedding []float32, nowUnix int64) error
+	ListAllContextEmbeddings(ctx context.Context) ([]ContextEmbedding, error)
+	UpsertMediaTag(ctx context.Context, tag MediaTag) error
+	ListAllMediaTags(ctx context.Context) ([]MediaTag, error)
 
 	IsBlacklisted(ctx context.Context, keywords, groupID string) (bool, error)
 	ListAllBlacklist(ctx context.Context) ([]BlacklistEntry, error)

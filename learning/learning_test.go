@@ -1007,3 +1007,202 @@ func TestFreshnessAndAntiRepetitionDiversity(t *testing.T) {
 		t.Fatalf("anti-repetition penalty too weak: recent(甲)=%d fresh(乙)=%d", hitsA, hitsB)
 	}
 }
+
+func TestBanditThompsonSamplingAndImplicitFeedback(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, nil, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTS := int64(1_798_100_000)
+	engine.now = func() time.Time { return time.Unix(baseTS, 0) }
+
+	// Seed two equal-count answers under the same context.
+	for i := 0; i < 4; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "整活测试", "好笑接梗", "g1", "好笑接梗", baseTS, 6, MaxAnswerVariants)
+		_, _ = store.UpsertLearningPair(ctx, "整活测试", "冷场废话", "g1", "冷场废话", baseTS, 6, MaxAnswerVariants)
+	}
+
+	// Simulate bot saying "好笑接梗" -> group laughs within 10s (4 times) -> positive Bandit reward!
+	for i := 0; i < 4; i++ {
+		ts := baseTS + int64(i*200)
+		engine.now = func() time.Time { return time.Unix(ts, 0) }
+		engine.RecordBotSent(ctx, "g1", "bot", "bot-pos-"+strconv.Itoa(i), "好笑接梗")
+		_, _ = engine.Observe(ctx, &platform.Message{
+			ID: "u-laugh-" + strconv.Itoa(i), Chat: platform.Chat{ID: "g1", Kind: "group"},
+			Sender: platform.User{ID: "u1"}, Text: "哈哈哈哈笑死我了", Timestamp: ts + 8,
+		}, "bot", false)
+	}
+
+	// Simulate bot saying "冷场废话" -> silence > 200s (8 times) -> weak negative Bandit penalty!
+	for i := 0; i < 8; i++ {
+		ts := baseTS + 1000 + int64(i*300)
+		engine.now = func() time.Time { return time.Unix(ts, 0) }
+		engine.RecordBotSent(ctx, "g1", "bot", "bot-neg-"+strconv.Itoa(i), "冷场废话")
+		_, _ = engine.Observe(ctx, &platform.Message{
+			ID: "u-cold-" + strconv.Itoa(i), Chat: platform.Chat{ID: "g1", Kind: "group"},
+			Sender: platform.User{ID: "u2"}, Text: "换个话题吧", Timestamp: ts + 220,
+		}, "bot", false)
+	}
+
+	// Clear recent bot replies so only Bandit posterior differentiates the two answers.
+	engine.recentMu.Lock()
+	delete(engine.recentBotReplies, "g1")
+	engine.recentMu.Unlock()
+
+	obs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u3", Canonical: "整活测试", PlainText: "整活测试",
+			Keywords: "整活测试", IsPureText: true, Timestamp: baseTS + 5000,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: true,
+	}
+	goodHits, badHits := 0, 0
+	for i := 0; i < 300; i++ {
+		if msg, ok := engine.DecideReply(ctx, obs); ok {
+			if msg == "好笑接梗" {
+				goodHits++
+			} else if msg == "冷场废话" {
+				badHits++
+			}
+		}
+	}
+	if goodHits < badHits*2 {
+		t.Fatalf("Thompson Sampling failed to favor positively rewarded answer: good=%d bad=%d", goodHits, badHits)
+	}
+}
+
+func TestShortBigramSlidingTopicSynonymsAndSemanticMemeTags(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	media, err := NewMediaStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, media, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTS := int64(1_798_200_000)
+	engine.now = func() time.Time { return time.Unix(baseTS+20, 0) }
+
+	// 1. Synonym normalization: "bf1" and "战地一" map to canonical "战地1".
+	gcfg := engine.GlobalConfig()
+	gcfg.Synonyms = [][]string{{"战地1", "战地一", "bf1"}}
+	if err := engine.UpdateGlobalConfig(ctx, gcfg); err != nil {
+		t.Fatal(err)
+	}
+	kw1, _ := ComputeKeywords("今晚一起打BF1吗", "今晚一起打BF1吗", true, tok, 3)
+	kw2, _ := ComputeKeywords("今晚一起打战地一吗", "今晚一起打战地一吗", true, tok, 3)
+	if kw1 != kw2 {
+		t.Fatalf("synonym normalization mismatch: %q vs %q", kw1, kw2)
+	}
+
+	// 2. Short-phrase character 2-gram matching ("服务器炸了" <-> "又炸服了" / "土豆炸了").
+	for i := 0; i < 4; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "服务器炸了", "日常土豆服务器", "g1", "日常土豆服务器", baseTS, 6, MaxAnswerVariants)
+	}
+	engine.InvalidateCaches()
+	shortObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u1", Canonical: "服务器又炸了", PlainText: "服务器又炸了",
+			Keywords: "服务器又炸了", IsPureText: true, Timestamp: baseTS + 20,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: false,
+	}
+	matchedShort := false
+	for i := 0; i < 60; i++ {
+		if msg, ok := engine.DecideReply(ctx, shortObs); ok && msg == "日常土豆服务器" {
+			matchedShort = true
+			break
+		}
+	}
+	if !matchedShort {
+		t.Fatal("short-phrase char 2-gram failed to match 服务器又炸了 -> 服务器炸了")
+	}
+
+	// 3. Sliding-window 45s multi-turn topic fusion: prior chat sets topic, short reaction triggers reply!
+	for i := 0; i < 4; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "显卡 涨价 离谱", "等下一代吧", "g2", "等下一代吧", baseTS, 6, MaxAnswerVariants)
+	}
+	engine.InvalidateCaches()
+	engine.recordGroupTopic("g2", []string{"显卡", "涨价"}, baseTS+10)
+	reactiveObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g2", UserID: "u2", Canonical: "离谱", PlainText: "离谱",
+			Keywords: "离谱", KeywordSet: []string{"离谱"}, IsPureText: true, Timestamp: baseTS + 20,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g2"),
+		TargetsBot: false,
+	}
+	matchedTopic := false
+	for i := 0; i < 60; i++ {
+		if msg, ok := engine.DecideReply(ctx, reactiveObs); ok && msg == "等下一代吧" {
+			matchedTopic = true
+			break
+		}
+	}
+	if !matchedTopic {
+		t.Fatal("45s sliding-window topic fusion failed to match reactive message")
+	}
+
+	// 4. Semantic vector retrieval + OCR/VLM text->meme matching via mock AI sidecar.
+	memeID, err := media.SaveBytes(makeTestPNG(t, 200, 120, 40), "sleepy-cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vecSleep := []float32{0.9, 0.4, 0.1, 0.0}
+	vecGame := []float32{0.0, 0.1, 0.9, 0.4}
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		embs := make([][]float32, len(req.Texts))
+		for i, text := range req.Texts {
+			if strings.Contains(text, "困") || strings.Contains(text, "睡") {
+				embs[i] = vecSleep
+			} else {
+				embs[i] = vecGame
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": embs})
+	}))
+	defer mockSrv.Close()
+
+	engine.SetAIClient(NewAIClient(AIConfig{SidecarURL: mockSrv.URL}))
+	_ = store.UpsertMediaTag(ctx, MediaTag{
+		MediaID: memeID, OCRText: "困死了想睡觉", Tags: []string{"好困", "睡觉"},
+		Embedding: vecSleep, UpdatedAt: baseTS,
+	})
+	engine.loadVectorsAndMediaTags(ctx)
+
+	// Pure text "困死了" triggers the matching sleepy sticker!
+	sleepObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g3", UserID: "u1", Canonical: "今天好困啊", PlainText: "今天好困啊",
+			Keywords: "今天好困啊", IsPureText: true, Timestamp: baseTS + 20,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g3"),
+		TargetsBot: true,
+	}
+	replyMeme, ok := engine.DecideReply(ctx, sleepObs)
+	if !ok || replyMeme != "[meme:"+memeID+"]" {
+		t.Fatalf("text->meme semantic/tag match = (%q, %v), want [meme:%s]", replyMeme, ok, memeID)
+	}
+}

@@ -59,6 +59,15 @@ func main() {
 				if engErr != nil {
 					log.Printf("group chat learning init failed error=%v", engErr)
 				} else {
+					if aiClient := learning.NewAIClient(learning.AIConfig{
+						SidecarURL:  utils.Config("learning_ai_url"),
+						VisionURL:   utils.Config("learning_vision_url"),
+						VisionModel: utils.Config("learning_vision_model"),
+					}); aiClient != nil {
+						engine.SetAIClient(aiClient)
+						log.Printf("learning ai sidecar enabled embed=%v ocr=%v vision=%v",
+							aiClient.HasEmbedding(), aiClient.HasOCR(), aiClient.HasVision())
+					}
 					commands.SetLearningEngine(engine)
 					go engine.RunBackground(ctx, bot)
 					log.Printf("group chat learning enabled media_dir=%q", mediaStore.Dir())

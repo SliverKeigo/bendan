@@ -213,3 +213,23 @@ func BenchmarkObserveText10k(b *testing.B) {
 		}, "bot", false)
 	}
 }
+
+func BenchmarkVectorIndexSearch10k512d(b *testing.B) {
+	idx := newVectorIndex[int64]()
+	vec := make([]float32, 512)
+	for i := 0; i < 10000; i++ {
+		for d := range vec {
+			vec[d] = float32(((i*31+d*17)%100)-50) / 50.0
+		}
+		idx.Upsert(int64(i+1), vec)
+	}
+	query := make([]float32, 512)
+	for d := range query {
+		query[d] = float32(((d*23 + 7) % 100)) / 100.0
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = idx.Search(query, 0.75, 5)
+	}
+}

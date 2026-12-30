@@ -16,27 +16,32 @@ import (
 )
 
 const (
-	contextWindowSeconds = 3600
-	linkWindowSeconds    = 180 // implicit conversational linking window (3 min)
-	repeatWindowSeconds  = 300 // group repeat detection window (5 min)
-	recentContextLimit   = 8
-	minSpeakDayMessages  = 30
-	speakTickInterval    = 3 * time.Minute
-	pruneTickInterval    = time.Hour
-	maxLearnPlainRunes   = 150
-	maxLearnLines        = 4
-	memeRepeatThreshold  = 2
-	memeReplyProbability = 0.20
-	memeReplyCooldownSec = 90
-	memeSpeakProbability = 0.30
-	memePopularMinHits   = 3
-	popularMemePoolLimit = 50
-	maxPopularMemeWeight = 20
-	fuzzyTopContexts     = 5
-	freshnessHalfLifeSec = 7 * 86400.0
-	recentReplyMemory    = 8
-	repeatPenaltyFactor  = 0.10
-	cacheTTLSeconds      = 60
+	contextWindowSeconds  = 3600
+	linkWindowSeconds     = 180 // implicit conversational linking window (3 min)
+	repeatWindowSeconds   = 300 // group repeat detection window (5 min)
+	topicWindowSeconds    = 45  // sliding-window multi-turn topic memory
+	topicWindowMaxEntries = 3
+	recentContextLimit    = 8
+	minSpeakDayMessages   = 30
+	speakTickInterval     = 3 * time.Minute
+	pruneTickInterval     = time.Hour
+	maxLearnPlainRunes    = 150
+	maxLearnLines         = 4
+	memeRepeatThreshold   = 2
+	memeReplyProbability  = 0.20
+	memeReplyCooldownSec  = 90
+	memeSpeakProbability  = 0.30
+	memePopularMinHits    = 3
+	popularMemePoolLimit  = 50
+	maxPopularMemeWeight  = 20
+	fuzzyTopContexts      = 5
+	semanticContextMinSim = 0.78
+	semanticMemeMinSim    = 0.72
+	textToMemeProbability = 0.25
+	freshnessHalfLifeSec  = 7 * 86400.0
+	recentReplyMemory     = 8
+	repeatPenaltyFactor   = 0.10
+	cacheTTLSeconds       = 60
 )
 
 // System replies that must never be learned or treated as bannable corpus items.
@@ -67,14 +72,22 @@ type Observation struct {
 	IsRepeat   bool
 }
 
+type topicEntry struct {
+	keywords []string
+	ts       int64
+}
+
 // Engine orchestrates learning, repeat/break-repeat, proactive warm-up speaking,
-// blacklist moderation, and media caching.
+// blacklist moderation, Bandit exploration-exploitation, semantic retrieval, and media caching.
 type Engine struct {
 	store    Store
 	media    *MediaStore
 	tok      *Tokenizer
 	isHushed func(chatID string) bool
 	now      func() time.Time
+
+	aiMu sync.RWMutex
+	ai   *AIClient
 
 	cfgMu     sync.RWMutex
 	globalCfg GlobalConfig
@@ -88,23 +101,37 @@ type Engine struct {
 	ctxIndexMu       sync.Mutex
 	ctxIndexLoadedAt int64
 
+	ctxVecs  *vectorIndex[int64]
+	memeVecs *vectorIndex[string]
+
+	mediaTagsMu sync.RWMutex
+	mediaTags   map[string]MediaTag
+
+	feedback *feedbackTracker
+
+	topicMu     sync.Mutex
+	groupTopics map[string][]topicEntry
+
 	recentMu         sync.RWMutex
 	recentBotReplies map[string][]string
 
 	memeMu        sync.Mutex
 	lastMemeReply map[string]int64
+
+	aiEmbedCh chan ChatContext
+	aiMediaCh chan string
 }
 
 // NewEngine constructs a learning Engine and loads initial global configuration,
-// blacklist cache, and inverted context index.
+// blacklist cache, inverted context index, and any persisted embeddings/media tags.
 func NewEngine(ctx context.Context, store Store, media *MediaStore, tok *Tokenizer, isHushed func(string) bool) (*Engine, error) {
 	globalCfg, err := store.GetGlobalConfig(ctx)
 	if err != nil {
 		globalCfg = DefaultGlobalConfig()
 	}
 	globalCfg.Normalize()
-	if tok != nil && len(globalCfg.Dictionary) > 0 {
-		_ = tok.SetCustomDict(globalCfg.Dictionary)
+	if tok != nil && (len(globalCfg.Dictionary) > 0 || len(globalCfg.Synonyms) > 0) {
+		_ = tok.SetConfig(globalCfg.Dictionary, globalCfg.Synonyms)
 	}
 	e := &Engine{
 		store:            store,
@@ -116,12 +143,56 @@ func NewEngine(ctx context.Context, store Store, media *MediaStore, tok *Tokeniz
 		groupCfgs:        make(map[string]GroupConfig),
 		blEntries:        make(map[string]BlacklistEntry),
 		ctxIndex:         newContextIndex(),
+		ctxVecs:          newVectorIndex[int64](),
+		memeVecs:         newVectorIndex[string](),
+		mediaTags:        make(map[string]MediaTag),
+		feedback:         newFeedbackTracker(),
+		groupTopics:      make(map[string][]topicEntry),
 		recentBotReplies: make(map[string][]string),
 		lastMemeReply:    make(map[string]int64),
+		aiEmbedCh:        make(chan ChatContext, 256),
+		aiMediaCh:        make(chan string, 128),
 	}
 	e.refreshBlacklist(ctx)
 	e.refreshContextIndex(ctx)
+	e.loadVectorsAndMediaTags(ctx)
 	return e, nil
+}
+
+// SetAIClient attaches an optional local AI sidecar / VLM client for semantic
+// embeddings and meme OCR/vision tagging. Nil disables external model calls.
+func (e *Engine) SetAIClient(client *AIClient) {
+	if e == nil {
+		return
+	}
+	e.aiMu.Lock()
+	e.ai = client
+	e.aiMu.Unlock()
+}
+
+func (e *Engine) aiClient() *AIClient {
+	e.aiMu.RLock()
+	c := e.ai
+	e.aiMu.RUnlock()
+	return c
+}
+
+func (e *Engine) loadVectorsAndMediaTags(ctx context.Context) {
+	if embs, err := e.store.ListAllContextEmbeddings(ctx); err == nil {
+		for _, ce := range embs {
+			e.ctxVecs.Upsert(ce.ContextID, ce.Embedding)
+		}
+	}
+	if tags, err := e.store.ListAllMediaTags(ctx); err == nil {
+		e.mediaTagsMu.Lock()
+		for _, t := range tags {
+			e.mediaTags[t.MediaID] = t
+			if len(t.Embedding) > 0 {
+				e.memeVecs.Upsert(t.MediaID, t.Embedding)
+			}
+		}
+		e.mediaTagsMu.Unlock()
+	}
 }
 
 // InvalidateCaches marks the in-memory blacklist and context inverted index stale
@@ -244,7 +315,7 @@ func (e *Engine) ensureContextIndex(ctx context.Context) {
 }
 
 func (e *Engine) noteContextUpserted(ctx context.Context, keywords string, nowUnix int64, maxCount int) {
-	if !strings.ContainsRune(keywords, ' ') || HasMediaTokens(keywords) {
+	if HasMediaTokens(keywords) {
 		return
 	}
 	if e.ctxIndex.TouchKeyword(keywords, nowUnix, maxCount) {
@@ -252,7 +323,94 @@ func (e *Engine) noteContextUpserted(ctx context.Context, keywords string, nowUn
 	}
 	if cNode, err := e.store.FindContext(ctx, keywords); err == nil && cNode != nil {
 		e.ctxIndex.Upsert(*cNode, e.tok)
+		if e.aiClient().HasEmbedding() && !e.ctxVecs.Has(cNode.ID) {
+			select {
+			case e.aiEmbedCh <- *cNode:
+			default:
+			}
+		}
 	}
+}
+
+func (e *Engine) enqueueUntaggedMemes(canonical string) {
+	ai := e.aiClient()
+	if !ai.HasOCR() && !ai.HasVision() {
+		return
+	}
+	rest := canonical
+	for {
+		idx := strings.Index(rest, "[meme:")
+		if idx < 0 {
+			return
+		}
+		rest = rest[idx+len("[meme:"):]
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return
+		}
+		mediaID := rest[:end]
+		rest = rest[end+1:]
+		if !IsValidMediaID(mediaID) {
+			continue
+		}
+		e.mediaTagsMu.RLock()
+		tag, exists := e.mediaTags[mediaID]
+		e.mediaTagsMu.RUnlock()
+		needsTag := !exists || (ai.HasVision() && tag.VLMDesc == "")
+		if needsTag {
+			select {
+			case e.aiMediaCh <- mediaID:
+			default:
+			}
+		}
+	}
+}
+
+func (e *Engine) recordGroupTopic(groupID string, kwSet []string, nowUnix int64) {
+	if groupID == "" || len(kwSet) == 0 {
+		return
+	}
+	e.topicMu.Lock()
+	list := e.groupTopics[groupID]
+	cutoff := nowUnix - topicWindowSeconds
+	kept := list[:0]
+	for _, item := range list {
+		if item.ts >= cutoff {
+			kept = append(kept, item)
+		}
+	}
+	kept = append(kept, topicEntry{keywords: slices.Clone(kwSet), ts: nowUnix})
+	if len(kept) > topicWindowMaxEntries {
+		kept = kept[len(kept)-topicWindowMaxEntries:]
+	}
+	e.groupTopics[groupID] = kept
+	e.topicMu.Unlock()
+}
+
+func (e *Engine) recentTopicKeywords(groupID string, nowUnix int64) []string {
+	if groupID == "" {
+		return nil
+	}
+	cutoff := nowUnix - topicWindowSeconds
+	e.topicMu.Lock()
+	list := e.groupTopics[groupID]
+	var out []string
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].ts < cutoff {
+			continue
+		}
+		for _, w := range list[i].keywords {
+			if w != "" && !slices.Contains(out, w) {
+				out = append(out, w)
+				if len(out) >= 6 {
+					e.topicMu.Unlock()
+					return out
+				}
+			}
+		}
+	}
+	e.topicMu.Unlock()
+	return out
 }
 
 func (e *Engine) recordRecentBotReply(groupID, keywords string) {
@@ -293,6 +451,17 @@ func (e *Engine) Store() Store { return e.store }
 // Media exposes the local mounted media cache.
 func (e *Engine) Media() *MediaStore { return e.media }
 
+func cloneSynonyms(src [][]string) [][]string {
+	if len(src) == 0 {
+		return [][]string{}
+	}
+	out := make([][]string, len(src))
+	for i, g := range src {
+		out[i] = slices.Clone(g)
+	}
+	return out
+}
+
 // GlobalConfig returns a copy of the active global configuration.
 func (e *Engine) GlobalConfig() GlobalConfig {
 	e.cfgMu.RLock()
@@ -300,6 +469,7 @@ func (e *Engine) GlobalConfig() GlobalConfig {
 	cfg.BanWords = slices.Clone(cfg.BanWords)
 	cfg.BanUsers = slices.Clone(cfg.BanUsers)
 	cfg.Dictionary = slices.Clone(cfg.Dictionary)
+	cfg.Synonyms = cloneSynonyms(cfg.Synonyms)
 	e.cfgMu.RUnlock()
 	return cfg
 }
@@ -314,8 +484,8 @@ func (e *Engine) UpdateGlobalConfig(ctx context.Context, cfg GlobalConfig) error
 		log.Printf("learning cap learn counts failed: %v", err)
 	}
 	if e.tok != nil {
-		if err := e.tok.SetCustomDict(cfg.Dictionary); err != nil {
-			log.Printf("learning reload custom dict failed: %v", err)
+		if err := e.tok.SetConfig(cfg.Dictionary, cfg.Synonyms); err != nil {
+			log.Printf("learning reload custom dict/synonyms failed: %v", err)
 		}
 	}
 	e.cfgMu.Lock()
@@ -323,7 +493,9 @@ func (e *Engine) UpdateGlobalConfig(ctx context.Context, cfg GlobalConfig) error
 	e.globalCfg.BanWords = slices.Clone(cfg.BanWords)
 	e.globalCfg.BanUsers = slices.Clone(cfg.BanUsers)
 	e.globalCfg.Dictionary = slices.Clone(cfg.Dictionary)
+	e.globalCfg.Synonyms = cloneSynonyms(cfg.Synonyms)
 	e.cfgMu.Unlock()
+	e.InvalidateCaches()
 	return nil
 }
 
@@ -551,6 +723,15 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 		ts = e.now().Unix()
 	}
 
+	// Evaluate implicit Bandit engagement feedback for the bot's previous turn in this group.
+	replyToID := ""
+	if msg.ReplyTo != nil {
+		replyToID = msg.ReplyTo.ID
+	}
+	if ansKW, ansCanon, posDelta, negDelta, scored := e.feedback.EvaluateHumanMessage(msg.Chat.ID, replyToID, canonical, plainText, ts); scored {
+		_ = e.store.RecordAnswerFeedback(ctx, msg.Chat.ID, ansKW, ansCanon, posDelta, negDelta)
+	}
+
 	cur := ChatMessage{
 		GroupID:    msg.Chat.ID,
 		UserID:     msg.Sender.ID,
@@ -578,8 +759,8 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 	}
 
 	// Link current message to the most relevant prior message from another speaker.
-	if msg.ReplyTo != nil && msg.ReplyTo.ID != "" {
-		replied, err := e.store.FindMessageByMessageID(ctx, msg.Chat.ID, msg.ReplyTo.ID)
+	if replyToID != "" {
+		replied, err := e.store.FindMessageByMessageID(ctx, msg.Chat.ID, replyToID)
 		if err == nil && replied != nil && replied.UserID != cur.UserID && isAllowedMsg(replied) {
 			_, _ = e.store.UpsertLearningPair(ctx, replied.Keywords, cur.Keywords, msg.Chat.ID, cur.Canonical, ts, globalCfg.LearnMaxCount, MaxAnswerVariants)
 			e.noteContextUpserted(ctx, replied.Keywords, ts, globalCfg.LearnMaxCount)
@@ -598,6 +779,12 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 
 	if err := e.store.SaveMessage(ctx, cur); err != nil {
 		return nil, err
+	}
+	if len(keywordSet) > 0 {
+		e.recordGroupTopic(msg.Chat.ID, keywordSet, ts)
+	}
+	if strings.Contains(canonical, "[meme:") {
+		e.enqueueUntaggedMemes(canonical)
 	}
 
 	return &Observation{
@@ -698,10 +885,12 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 					continue
 				}
 				scored = append(scored, scoredAnswer{
-					keywords:  cand.Keywords,
-					support:   float64(max(cand.Count, 1)),
-					updatedAt: cand.UpdatedAt,
-					messages:  cand.Messages,
+					keywords:    cand.Keywords,
+					support:     float64(max(cand.Count, 1)),
+					posFeedback: cand.PosFeedback,
+					negFeedback: cand.NegFeedback,
+					updatedAt:   cand.UpdatedAt,
+					messages:    cand.Messages,
 				})
 			}
 			if len(scored) > 0 {
@@ -715,15 +904,22 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 		}
 	}
 
-	// Stage 2: Fuzzy inverted-index retrieval with cross-context answer fusion
-	// when exact context lookup had no eligible candidates.
-	if !hadExactCandidates && len(cur.KeywordSet) >= fuzzyMinSharedTokens {
-		if msg, ok := e.decideFuzzyReply(ctx, obs, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+	// Stage 2: Local zero-alloc inverted-index retrieval (multi-keyword Dice,
+	// short-text character 2-gram, and 45s sliding-window topic fusion).
+	if !hadExactCandidates {
+		if msg, ok := e.decideLocalFuzzyReply(ctx, obs, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
 			return msg, true
 		}
 	}
 
-	// Stage 3: Meme battle fallback when a group member sends a meme.
+	// Stage 3: Semantic vector retrieval (bge-small-zh) + contextual text->meme matching.
+	if !hadExactCandidates && cur.IsPureText && strings.TrimSpace(cur.PlainText) != "" {
+		if msg, ok := e.decideSemanticAndMemeTagReply(ctx, obs, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+			return msg, true
+		}
+	}
+
+	// Stage 4: Meme battle fallback when a group member sends a meme.
 	if strings.Contains(cur.Canonical, "[meme:") {
 		return e.decideMemeBattleReply(ctx, obs, ctxNode, banWords)
 	}
@@ -731,20 +927,19 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 }
 
 type scoredAnswer struct {
-	keywords  string
-	support   float64
-	updatedAt int64
-	messages  []string
+	keywords    string
+	support     float64
+	posFeedback float64
+	negFeedback float64
+	updatedAt   int64
+	messages    []string
 }
 
-func (e *Engine) decideFuzzyReply(ctx context.Context, obs *Observation, answerThreshold, crossThreshold int, banWords []string, blView map[string]BlacklistEntry, nowUnix int64) (string, bool) {
-	cur := obs.Message
-	e.ensureContextIndex(ctx)
-	matches := e.ctxIndex.SearchFuzzy(cur.KeywordSet, cur.Keywords, e.tok, fuzzyTopContexts)
+func (e *Engine) fuseMatchedContexts(ctx context.Context, obs *Observation, matches []scoredContext, answerThreshold, crossThreshold int, banWords []string, blView map[string]BlacklistEntry, nowUnix int64) (string, bool) {
 	if len(matches) == 0 {
 		return "", false
 	}
-
+	cur := obs.Message
 	ids := make([]int64, len(matches))
 	simByCtx := make(map[int64]float64, len(matches))
 	for i, m := range matches {
@@ -775,6 +970,8 @@ func (e *Engine) decideFuzzyReply(ctx context.Context, obs *Observation, answerT
 		contrib := float64(max(cand.Count, 1)) * sim
 		if existing, ok := fusedByKW[cand.Keywords]; ok {
 			existing.support += contrib
+			existing.posFeedback += cand.PosFeedback
+			existing.negFeedback += cand.NegFeedback
 			if cand.UpdatedAt > existing.updatedAt {
 				existing.updatedAt = cand.UpdatedAt
 			}
@@ -785,10 +982,12 @@ func (e *Engine) decideFuzzyReply(ctx context.Context, obs *Observation, answerT
 			}
 		} else {
 			fusedByKW[cand.Keywords] = &scoredAnswer{
-				keywords:  cand.Keywords,
-				support:   contrib,
-				updatedAt: cand.UpdatedAt,
-				messages:  slices.Clone(cand.Messages),
+				keywords:    cand.Keywords,
+				support:     contrib,
+				posFeedback: cand.PosFeedback,
+				negFeedback: cand.NegFeedback,
+				updatedAt:   cand.UpdatedAt,
+				messages:    slices.Clone(cand.Messages),
 			}
 			order = append(order, cand.Keywords)
 		}
@@ -813,6 +1012,174 @@ func (e *Engine) decideFuzzyReply(ctx context.Context, obs *Observation, answerT
 		return "", false
 	}
 	return e.pickSendableVariant(chosen.messages, banWords)
+}
+
+func (e *Engine) decideLocalFuzzyReply(ctx context.Context, obs *Observation, answerThreshold, crossThreshold int, banWords []string, blView map[string]BlacklistEntry, nowUnix int64) (string, bool) {
+	cur := obs.Message
+	e.ensureContextIndex(ctx)
+
+	// 2a. Multi-keyword IDF-weighted Dice search.
+	if len(cur.KeywordSet) >= fuzzyMinSharedTokens {
+		if matches := e.ctxIndex.SearchFuzzy(cur.KeywordSet, cur.Keywords, e.tok, fuzzyTopContexts); len(matches) > 0 {
+			if msg, ok := e.fuseMatchedContexts(ctx, obs, matches, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+				return msg, true
+			}
+		}
+	}
+
+	// 2b. Short-phrase character 2-gram search (handles 3..12 rune Chinese phrases like "又炸服了" <-> "服务器炸了").
+	if cur.IsPureText && len(cur.KeywordSet) < fuzzyMinSharedTokens {
+		if matches := e.ctxIndex.SearchShortBigram(cur.PlainText, cur.Keywords, fuzzyTopContexts); len(matches) > 0 {
+			if msg, ok := e.fuseMatchedContexts(ctx, obs, matches, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+				return msg, true
+			}
+		}
+
+		// 2c. Sliding-window multi-turn topic fusion: combine short reactive message with recent 45s group topic keywords.
+		topicKWs := e.recentTopicKeywords(cur.GroupID, cur.Timestamp)
+		if len(topicKWs) > 0 {
+			combined := make([]string, 0, len(cur.KeywordSet)+len(topicKWs))
+			combined = append(combined, cur.KeywordSet...)
+			for _, w := range topicKWs {
+				if !slices.Contains(combined, w) {
+					combined = append(combined, w)
+				}
+			}
+			if len(combined) >= fuzzyMinSharedTokens {
+				matches := e.ctxIndex.SearchFuzzy(combined, cur.Keywords, e.tok, fuzzyTopContexts)
+				for i := range matches {
+					matches[i].similarity *= 0.75 // discount inherited topic matches to preserve high precision
+				}
+				if len(matches) > 0 {
+					if msg, ok := e.fuseMatchedContexts(ctx, obs, matches, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+						return msg, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func (e *Engine) decideSemanticAndMemeTagReply(ctx context.Context, obs *Observation, answerThreshold, crossThreshold int, banWords []string, blView map[string]BlacklistEntry, nowUnix int64) (string, bool) {
+	cur := obs.Message
+	ai := e.aiClient()
+
+	var qVec []float32
+	if ai.HasEmbedding() && (e.ctxVecs.Len() > 0 || e.memeVecs.Len() > 0) {
+		if vec, err := ai.Embed(ctx, cur.PlainText); err == nil && len(vec) > 0 {
+			qVec = vec
+		}
+	}
+
+	// 3a. Semantic vector search over learned contexts (catches synonyms/paraphrases like BF1 <-> 战地一).
+	if len(qVec) > 0 && e.ctxVecs.Len() > 0 {
+		hits := e.ctxVecs.Search(qVec, semanticContextMinSim, fuzzyTopContexts)
+		if len(hits) > 0 {
+			matches := make([]scoredContext, len(hits))
+			for i, h := range hits {
+				matches[i] = scoredContext{contextID: h.Key, similarity: h.Similarity, score: h.Similarity}
+			}
+			if msg, ok := e.fuseMatchedContexts(ctx, obs, matches, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+				return msg, true
+			}
+		}
+	}
+
+	// 3b. Contextual text -> tagged meme matching (OCR text + VLM tags + semantic vector).
+	if !obs.TargetsBot {
+		if e.isMemeReplyCoolingDown(cur.GroupID, nowUnix) || rand.Float64() >= textToMemeProbability {
+			return "", false
+		}
+	}
+	if meme, ok := e.matchTaggedMemeForText(cur.PlainText, cur.KeywordSet, qVec, cur.GroupID, banWords, blView); ok {
+		if !obs.TargetsBot {
+			e.markMemeReply(cur.GroupID, nowUnix)
+		}
+		return meme, true
+	}
+	return "", false
+}
+
+func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec []float32, groupID string, banWords []string, blView map[string]BlacklistEntry) (string, bool) {
+	type memeCand struct {
+		canonical string
+		score     float64
+	}
+	var cands []memeCand
+
+	// Vector match against meme OCR+VLM embeddings.
+	if len(qVec) > 0 && e.memeVecs.Len() > 0 {
+		for _, h := range e.memeVecs.Search(qVec, semanticMemeMinSim, 8) {
+			canon := "[meme:" + h.Key + "]"
+			if !isAllowedCanonical(canon, banWords) || isBlacklistedIn(blView, canon, groupID) || !CanSendCanonical(canon, e.media) {
+				continue
+			}
+			score := h.Similarity
+			if e.isRecentBotReply(groupID, canon) {
+				score *= repeatPenaltyFactor
+			}
+			cands = append(cands, memeCand{canonical: canon, score: score})
+		}
+	}
+
+	// Fast lexical match against OCR text & VLM tags (works even when embedding sidecar is offline).
+	if len(cands) == 0 {
+		lowerPlain := strings.ToLower(strings.TrimSpace(plainText))
+		if utf8.RuneCountInString(lowerPlain) >= 2 {
+			e.mediaTagsMu.RLock()
+			for mediaID, tag := range e.mediaTags {
+				score := 0.0
+				for _, t := range tag.Tags {
+					lt := strings.ToLower(t)
+					if lt != "" && (lowerPlain == lt || (utf8.RuneCountInString(lt) >= 2 && strings.Contains(lowerPlain, lt))) {
+						score += 1.0
+					}
+				}
+				if tag.OCRText != "" {
+					lo := strings.ToLower(tag.OCRText)
+					if lowerPlain == lo || (utf8.RuneCountInString(lowerPlain) >= 2 && strings.Contains(lo, lowerPlain)) {
+						score += 1.2
+					} else {
+						for _, kw := range kwSet {
+							if utf8.RuneCountInString(kw) >= 2 && strings.Contains(lo, strings.ToLower(kw)) {
+								score += 0.6
+							}
+						}
+					}
+				}
+				if score < 1.0 {
+					continue
+				}
+				canon := "[meme:" + mediaID + "]"
+				if !isAllowedCanonical(canon, banWords) || isBlacklistedIn(blView, canon, groupID) || !CanSendCanonical(canon, e.media) {
+					continue
+				}
+				if e.isRecentBotReply(groupID, canon) {
+					score *= repeatPenaltyFactor
+				}
+				cands = append(cands, memeCand{canonical: canon, score: score})
+			}
+			e.mediaTagsMu.RUnlock()
+		}
+	}
+
+	if len(cands) == 0 {
+		return "", false
+	}
+	total := 0.0
+	for _, c := range cands {
+		total += c.score
+	}
+	r := rand.Float64() * total
+	acc := 0.0
+	for _, c := range cands {
+		acc += c.score
+		if r < acc {
+			return c.canonical, true
+		}
+	}
+	return cands[len(cands)-1].canonical, true
 }
 
 func isPureMemeCanonical(s string) bool {
@@ -958,6 +1325,7 @@ func (e *Engine) weightedPickPopularMeme(candidates []PopularMeme, groupID strin
 	for i, c := range candidates {
 		w := float64(min(max(c.Count, 1), maxPopularMemeWeight))
 		w *= freshnessMultiplier(c.UpdatedAt, nowUnix)
+		w *= thompsonMultiplier(float64(c.Count), c.PosFeedback, c.NegFeedback)
 		if len(recent) > 0 && slices.Contains(recent, c.Keywords) {
 			w *= repeatPenaltyFactor
 		}
@@ -1018,6 +1386,7 @@ func (e *Engine) weightedSelectScored(candidates []scoredAnswer, groupID string,
 	sumWeight := 0.0
 	for i, c := range candidates {
 		w := max(c.support, 0.5) * freshnessMultiplier(c.updatedAt, nowUnix)
+		w *= thompsonMultiplier(c.support, c.posFeedback, c.negFeedback)
 		if e.isRecentBotReply(groupID, c.keywords) {
 			w *= repeatPenaltyFactor
 		}
@@ -1107,7 +1476,9 @@ func (e *Engine) RecordBotSent(ctx context.Context, groupID, botID, messageID, c
 		plainText = stripMediaTokens(canonical)
 	}
 	keywords, kwSet := ComputeKeywords(canonical, plainText, isPureText, e.tok, globalCfg.KeywordsSize)
+	nowUnix := e.now().Unix()
 	e.recordRecentBotReply(groupID, keywords)
+	e.feedback.RecordBotTurn(groupID, messageID, keywords, canonical, nowUnix)
 	_ = e.store.SaveMessage(ctx, ChatMessage{
 		GroupID:    groupID,
 		UserID:     botID,
@@ -1117,7 +1488,7 @@ func (e *Engine) RecordBotSent(ctx context.Context, groupID, botID, messageID, c
 		Keywords:   keywords,
 		KeywordSet: kwSet,
 		IsPureText: isPureText,
-		Timestamp:  e.now().Unix(),
+		Timestamp:  nowUnix,
 	})
 }
 
@@ -1373,6 +1744,7 @@ func (e *Engine) pickSpeakAnswer(answers []ChatAnswer, groupID string, nowUnix i
 	total := 0.0
 	for i, a := range answers {
 		w := float64(max(a.Count, 1)) * freshnessMultiplier(a.UpdatedAt, nowUnix)
+		w *= thompsonMultiplier(float64(a.Count), a.PosFeedback, a.NegFeedback)
 		if e.isRecentBotReply(groupID, a.Keywords) {
 			w *= repeatPenaltyFactor
 		}
@@ -1422,11 +1794,14 @@ func (e *Engine) SendCanonical(ctx context.Context, bot platform.Bot, chat platf
 	return sent, nil
 }
 
-// RunBackground runs proactive warm-up speaking every 3 minutes and hourly message
-// retention cleanup until ctx is cancelled.
+// RunBackground runs proactive warm-up speaking every 3 minutes, hourly message
+// retention cleanup, and optional background AI embedding/OCR/VLM indexing until ctx is cancelled.
 func (e *Engine) RunBackground(ctx context.Context, bot platform.Bot) {
 	if e == nil || bot == nil {
 		return
+	}
+	if e.aiClient() != nil {
+		go e.runAIWorker(ctx)
 	}
 	speakTicker := time.NewTicker(speakTickInterval)
 	pruneTicker := time.NewTicker(pruneTickInterval)
@@ -1444,6 +1819,173 @@ func (e *Engine) RunBackground(ctx context.Context, bot platform.Bot) {
 			if removed, err := e.store.PruneMessagesBefore(ctx, cutoff); err == nil && removed > 0 {
 				log.Printf("learning pruned expired messages count=%d", removed)
 			}
+		}
+	}
+}
+
+func (e *Engine) runAIWorker(ctx context.Context) {
+	// Gently backfill existing contexts and memes once on startup, then process live arrivals.
+	go e.runStartupAIBackfill(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case c := <-e.aiEmbedCh:
+			e.embedSingleContext(ctx, c)
+		case mediaID := <-e.aiMediaCh:
+			e.tagSingleMedia(ctx, mediaID)
+		}
+	}
+}
+
+func (e *Engine) embedSingleContext(ctx context.Context, c ChatContext) {
+	ai := e.aiClient()
+	if !ai.HasEmbedding() || HasMediaTokens(c.Keywords) || e.ctxVecs.Has(c.ID) {
+		return
+	}
+	vecs, err := ai.EmbedBatch(ctx, []string{c.Keywords})
+	if err != nil || len(vecs) == 0 {
+		return
+	}
+	if err := e.store.UpsertContextEmbedding(ctx, c.ID, vecs[0], e.now().Unix()); err == nil {
+		e.ctxVecs.Upsert(c.ID, vecs[0])
+	}
+}
+
+func (e *Engine) tagSingleMedia(ctx context.Context, mediaID string) {
+	ai := e.aiClient()
+	if e.media == nil || (!ai.HasOCR() && !ai.HasVision()) {
+		return
+	}
+	e.mediaTagsMu.RLock()
+	existing, hasExisting := e.mediaTags[mediaID]
+	e.mediaTagsMu.RUnlock()
+
+	needOCR := ai.HasOCR() && (!hasExisting || existing.OCRText == "")
+	needVision := ai.HasVision() && (!hasExisting || existing.VLMDesc == "")
+	if !needOCR && !needVision && (!ai.HasEmbedding() || e.memeVecs.Has(mediaID)) {
+		return
+	}
+
+	data, _, err := e.media.LoadMedia(mediaID)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	b64 := EncodeImageForAI(data, mediaID)
+
+	tag := existing
+	tag.MediaID = mediaID
+	if needOCR {
+		if text, ocrErr := ai.OCR(ctx, b64); ocrErr == nil {
+			tag.OCRText = text
+		}
+	}
+	if needVision {
+		if desc, tags, vErr := ai.VisionTag(ctx, b64); vErr == nil {
+			if desc != "" {
+				tag.VLMDesc = desc
+			}
+			if len(tags) > 0 {
+				tag.Tags = tags
+			}
+		}
+	}
+
+	// Build combined searchable description for dense semantic embedding.
+	var parts []string
+	if tag.OCRText != "" {
+		parts = append(parts, tag.OCRText)
+	}
+	if tag.VLMDesc != "" {
+		parts = append(parts, tag.VLMDesc)
+	}
+	if len(tag.Tags) > 0 {
+		parts = append(parts, strings.Join(tag.Tags, " "))
+	}
+	summary := strings.TrimSpace(strings.Join(parts, " "))
+	if summary != "" && ai.HasEmbedding() {
+		if vecs, embErr := ai.EmbedBatch(ctx, []string{summary}); embErr == nil && len(vecs) > 0 {
+			tag.Embedding = vecs[0]
+		}
+	}
+	tag.UpdatedAt = e.now().Unix()
+	if err := e.store.UpsertMediaTag(ctx, tag); err == nil {
+		e.mediaTagsMu.Lock()
+		e.mediaTags[mediaID] = tag
+		e.mediaTagsMu.Unlock()
+		if len(tag.Embedding) > 0 {
+			e.memeVecs.Upsert(mediaID, tag.Embedding)
+		}
+	}
+}
+
+func (e *Engine) runStartupAIBackfill(ctx context.Context) {
+	ai := e.aiClient()
+	if ai == nil {
+		return
+	}
+	// Backfill missing context embeddings in gentle batches of 32.
+	if ai.HasEmbedding() {
+		if contexts, err := e.store.ListAllContexts(ctx); err == nil {
+			var missing []ChatContext
+			for _, c := range contexts {
+				if !HasMediaTokens(c.Keywords) && !e.ctxVecs.Has(c.ID) {
+					missing = append(missing, c)
+				}
+			}
+			if len(missing) > 0 {
+				log.Printf("learning ai backfill contexts missing=%d", len(missing))
+				embedded := 0
+				for i := 0; i < len(missing); i += 32 {
+					if ctx.Err() != nil {
+						return
+					}
+					end := min(i+32, len(missing))
+					batch := missing[i:end]
+					texts := make([]string, len(batch))
+					for j, c := range batch {
+						texts[j] = c.Keywords
+					}
+					vecs, err := ai.EmbedBatch(ctx, texts)
+					if err != nil {
+						log.Printf("learning ai context backfill paused error=%v", err)
+						break
+					}
+					nowUnix := e.now().Unix()
+					for j := 0; j < len(batch) && j < len(vecs); j++ {
+						if err := e.store.UpsertContextEmbedding(ctx, batch[j].ID, vecs[j], nowUnix); err == nil {
+							e.ctxVecs.Upsert(batch[j].ID, vecs[j])
+							embedded++
+						}
+					}
+				}
+				log.Printf("learning ai backfill contexts done embedded=%d total_vectors=%d", embedded, e.ctxVecs.Len())
+			}
+		}
+	}
+
+	// Backfill untagged cached memes (OCR + optional VLM + semantic embedding).
+	if e.media != nil && (ai.HasOCR() || ai.HasVision()) {
+		ids := e.media.ListMediaIDs()
+		var todo []string
+		e.mediaTagsMu.RLock()
+		for _, id := range ids {
+			tag, exists := e.mediaTags[id]
+			if !exists || (ai.HasVision() && tag.VLMDesc == "") {
+				todo = append(todo, id)
+			}
+		}
+		e.mediaTagsMu.RUnlock()
+		if len(todo) > 0 {
+			log.Printf("learning ai backfill memes todo=%d", len(todo))
+			for _, id := range todo {
+				if ctx.Err() != nil {
+					return
+				}
+				e.tagSingleMedia(ctx, id)
+			}
+			log.Printf("learning ai backfill memes done tagged_vectors=%d", e.memeVecs.Len())
 		}
 	}
 }

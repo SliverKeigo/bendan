@@ -15,8 +15,10 @@ type answerLookupKey struct {
 }
 
 type memeHitStat struct {
-	total     int
-	updatedAt int64
+	total       int
+	posFeedback float64
+	negFeedback float64
+	updatedAt   int64
 }
 
 // MemoryStore is a concurrency-safe in-memory implementation of Store used for
@@ -35,6 +37,8 @@ type MemoryStore struct {
 	answerByKey   map[answerLookupKey]*ChatAnswer
 	kwGroupCounts map[string]map[string]int
 	popularMemes  map[string]map[string]*memeHitStat
+	ctxEmbeddings map[int64][]float32
+	mediaTags     map[string]MediaTag
 	blacklist     map[string]*BlacklistEntry
 	nextID        int64
 }
@@ -53,6 +57,8 @@ func NewMemoryStore() *MemoryStore {
 		answerByKey:   make(map[answerLookupKey]*ChatAnswer),
 		kwGroupCounts: make(map[string]map[string]int),
 		popularMemes:  make(map[string]map[string]*memeHitStat),
+		ctxEmbeddings: make(map[int64][]float32),
+		mediaTags:     make(map[string]MediaTag),
 		blacklist:     make(map[string]*BlacklistEntry),
 		nextID:        1,
 	}
@@ -342,6 +348,8 @@ func (m *MemoryStore) rebuildPopularMemesLocked() {
 			gm[a.Keywords] = st
 		}
 		st.total += a.Count
+		st.posFeedback += a.PosFeedback
+		st.negFeedback += a.NegFeedback
 		if a.UpdatedAt > st.updatedAt {
 			st.updatedAt = a.UpdatedAt
 		}
@@ -639,10 +647,12 @@ func (m *MemoryStore) ListPopularMemes(_ context.Context, groupID string, minTot
 			continue
 		}
 		out = append(out, PopularMeme{
-			GroupID:   groupID,
-			Keywords:  kw,
-			Count:     st.total,
-			UpdatedAt: st.updatedAt,
+			GroupID:     groupID,
+			Keywords:    kw,
+			Count:       st.total,
+			PosFeedback: st.posFeedback,
+			NegFeedback: st.negFeedback,
+			UpdatedAt:   st.updatedAt,
 		})
 	}
 	slices.SortFunc(out, func(a, b PopularMeme) int {
@@ -656,6 +666,82 @@ func (m *MemoryStore) ListPopularMemes(_ context.Context, groupID string, minTot
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) RecordAnswerFeedback(_ context.Context, groupID, answerKeywords, answerCanonical string, posDelta, negDelta float64) error {
+	if groupID == "" || (answerKeywords == "" && answerCanonical == "") || (posDelta == 0 && negDelta == 0) {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matchedMemeKW := ""
+	for _, a := range m.answers {
+		if a.GroupID != groupID {
+			continue
+		}
+		if a.Keywords == answerKeywords || (answerCanonical != "" && slices.Contains(a.Messages, answerCanonical)) {
+			a.PosFeedback += posDelta
+			a.NegFeedback += negDelta
+			if isPureMemeCanonical(a.Keywords) {
+				matchedMemeKW = a.Keywords
+			}
+		}
+	}
+	if matchedMemeKW != "" {
+		if gm := m.popularMemes[groupID]; gm != nil {
+			if st := gm[matchedMemeKW]; st != nil {
+				st.posFeedback += posDelta
+				st.negFeedback += negDelta
+			}
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpsertContextEmbedding(_ context.Context, contextID int64, embedding []float32, _ int64) error {
+	if contextID <= 0 || len(embedding) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	m.ctxEmbeddings[contextID] = slices.Clone(embedding)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemoryStore) ListAllContextEmbeddings(context.Context) ([]ContextEmbedding, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]ContextEmbedding, 0, len(m.ctxEmbeddings))
+	for id, vec := range m.ctxEmbeddings {
+		out = append(out, ContextEmbedding{ContextID: id, Embedding: slices.Clone(vec)})
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) UpsertMediaTag(_ context.Context, tag MediaTag) error {
+	if tag.MediaID == "" {
+		return nil
+	}
+	cp := tag
+	cp.Tags = slices.Clone(tag.Tags)
+	cp.Embedding = slices.Clone(tag.Embedding)
+	m.mu.Lock()
+	m.mediaTags[tag.MediaID] = cp
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemoryStore) ListAllMediaTags(context.Context) ([]MediaTag, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]MediaTag, 0, len(m.mediaTags))
+	for _, t := range m.mediaTags {
+		cp := t
+		cp.Tags = slices.Clone(t.Tags)
+		cp.Embedding = slices.Clone(t.Embedding)
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -883,6 +969,7 @@ func (m *MemoryStore) DeleteContextByID(_ context.Context, id int64) error {
 		delete(m.ctxByKeyword, c.Keywords)
 		delete(m.contexts, id)
 		delete(m.hotContexts, id)
+		delete(m.ctxEmbeddings, id)
 	}
 	ctxAnswers := slices.Clone(m.answersByCtx[id])
 	for _, a := range ctxAnswers {

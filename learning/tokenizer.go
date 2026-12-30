@@ -72,6 +72,8 @@ type tokenizerState struct {
 	seg      gse.Segmenter
 	stopMap  map[string]bool
 	userDict []string
+	synMap   map[string]string
+	synonyms [][]string
 }
 
 // Tokenizer wraps pure-Go gse segmentation and deterministic TF-IDF keyword extraction.
@@ -136,26 +138,69 @@ func buildSegmenter(customDict []string) (gse.Segmenter, error) {
 	return seg, nil
 }
 
-// SetCustomDict hot-reloads user dictionary terms safely.
+// SetCustomDict hot-reloads user dictionary terms safely while preserving synonyms.
 func (t *Tokenizer) SetCustomDict(words []string) error {
+	var curSyn [][]string
+	if cur := t.state.Load(); cur != nil {
+		curSyn = cur.synonyms
+	}
+	return t.SetConfig(words, curSyn)
+}
+
+// SetConfig hot-reloads both custom dictionary terms and synonym normalization groups.
+// Every synonym term is also registered in the segmenter dictionary so slang terms
+// (e.g. "战地一", "bf1") are not fragmented during Chinese segmentation.
+func (t *Tokenizer) SetConfig(words []string, synonyms [][]string) error {
 	cleaned := make([]string, 0, len(words))
 	seen := make(map[string]struct{}, len(words))
-	for _, w := range words {
+	addDict := func(w string) {
 		w = strings.TrimSpace(w)
 		if w == "" {
-			continue
+			return
 		}
 		if _, dup := seen[w]; dup {
-			continue
+			return
 		}
 		seen[w] = struct{}{}
 		cleaned = append(cleaned, w)
+	}
+	for _, w := range words {
+		addDict(w)
+	}
+
+	synMap := make(map[string]string)
+	cleanSyn := make([][]string, 0, len(synonyms))
+	for _, grp := range synonyms {
+		if len(grp) < 2 {
+			continue
+		}
+		var normGrp []string
+		for _, raw := range grp {
+			term := strings.TrimSpace(raw)
+			if term == "" {
+				continue
+			}
+			normGrp = append(normGrp, term)
+		}
+		if len(normGrp) < 2 {
+			continue
+		}
+		canonical := strings.ToLower(normGrp[0])
+		cleanSyn = append(cleanSyn, normGrp)
+		for _, term := range normGrp {
+			addDict(term)
+			lower := strings.ToLower(term)
+			if lower != term {
+				addDict(lower)
+			}
+			synMap[lower] = canonical
+		}
 	}
 
 	t.reloadMu.Lock()
 	defer t.reloadMu.Unlock()
 
-	if cur := t.state.Load(); cur != nil && slices.Equal(cur.userDict, cleaned) {
+	if cur := t.state.Load(); cur != nil && slices.Equal(cur.userDict, cleaned) && equalSynonyms(cur.synonyms, cleanSyn) {
 		return nil
 	}
 
@@ -167,8 +212,39 @@ func (t *Tokenizer) SetCustomDict(words []string) error {
 		seg:      seg,
 		stopMap:  seg.StopWordMap,
 		userDict: cleaned,
+		synMap:   synMap,
+		synonyms: cleanSyn,
 	})
 	return nil
+}
+
+func equalSynonyms(a, b [][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !slices.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeToken lowercases ASCII tokens and maps configured slang/synonyms to their canonical form.
+func (t *Tokenizer) NormalizeToken(w string) string {
+	w = strings.TrimSpace(w)
+	if w == "" {
+		return ""
+	}
+	lower := strings.ToLower(w)
+	if t != nil {
+		if st := t.state.Load(); st != nil && len(st.synMap) > 0 {
+			if canon, ok := st.synMap[lower]; ok {
+				return canon
+			}
+		}
+	}
+	return lower
 }
 
 type scoredWord struct {
@@ -203,6 +279,7 @@ func (t *Tokenizer) ExtractKeywords(plainText string, topK int) []string {
 	}
 	tokens := st.seg.Cut(plainText, true)
 	stopMap := st.stopMap
+	synMap := st.synMap
 
 	// Fast stack-allocated path for typical short chat messages (<= 16 unique tokens),
 	// avoiding heap map allocation while preserving exact TF-IDF scoring.
@@ -222,6 +299,11 @@ func (t *Tokenizer) ExtractKeywords(plainText string, topK int) []string {
 		}
 		if stopMap != nil && stopMap[w] {
 			continue
+		}
+		if len(synMap) > 0 {
+			if canon, ok := synMap[strings.ToLower(w)]; ok {
+				w = canon
+			}
 		}
 		total++
 		if spill != nil {
@@ -312,4 +394,30 @@ func ComputeKeywords(canonical, plainText string, isPureText bool, tok *Tokenize
 		return canonical, keywordList
 	}
 	return strings.Join(keywordList, " "), keywordList
+}
+
+// ExtractCharBigrams returns unique adjacent letter/digit character 2-grams from
+// short texts (e.g. "又炸服了" -> ["又炸", "炸服", "服了"]) for fuzzy short-phrase matching.
+func ExtractCharBigrams(s string) []string {
+	var runesBuf [32]rune
+	runes := runesBuf[:0]
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			runes = append(runes, r)
+			if len(runes) >= 24 {
+				break
+			}
+		}
+	}
+	if len(runes) < 3 {
+		return nil
+	}
+	out := make([]string, 0, len(runes)-1)
+	for i := 0; i < len(runes)-1; i++ {
+		bg := string(runes[i : i+2])
+		if !slices.Contains(out, bg) {
+			out = append(out, bg)
+		}
+	}
+	return out
 }
