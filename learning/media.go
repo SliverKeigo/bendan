@@ -38,8 +38,9 @@ type MediaStore struct {
 	dir    string
 	client *http.Client
 
-	mu        sync.RWMutex
-	uniqueMap map[string]string // OneBot file_unique -> cached mediaID
+	mu         sync.RWMutex
+	uniqueMap  map[string]string   // OneBot file_unique -> cached mediaID
+	knownFiles map[string]struct{} // validated cached mediaIDs confirmed on disk
 }
 
 // NewMediaStore creates the mounted media directory if absent and initializes MediaStore.
@@ -51,9 +52,10 @@ func NewMediaStore(dir string) (*MediaStore, error) {
 		return nil, fmt.Errorf("create media directory %s: %w", dir, err)
 	}
 	return &MediaStore{
-		dir:       dir,
-		client:    &http.Client{Timeout: mediaTimeout},
-		uniqueMap: make(map[string]string),
+		dir:        dir,
+		client:     &http.Client{Timeout: mediaTimeout},
+		uniqueMap:  make(map[string]string),
+		knownFiles: make(map[string]struct{}),
 	}, nil
 }
 
@@ -177,14 +179,18 @@ func (m *MediaStore) SaveBytes(data []byte, fileUnique string) (string, error) {
 		}
 	}
 
+	m.mu.Lock()
+	if m.knownFiles == nil {
+		m.knownFiles = make(map[string]struct{})
+	}
+	m.knownFiles[mediaID] = struct{}{}
 	if fileUnique != "" {
-		m.mu.Lock()
 		if len(m.uniqueMap) > 4096 {
 			m.uniqueMap = make(map[string]string)
 		}
 		m.uniqueMap[fileUnique] = mediaID
-		m.mu.Unlock()
 	}
+	m.mu.Unlock()
 	return mediaID, nil
 }
 
@@ -233,6 +239,30 @@ func (m *MediaStore) CacheImage(ctx context.Context, rawURL, fileUnique string) 
 	return m.SaveBytes(data, fileUnique)
 }
 
+// HasMedia reports whether mediaID exists in the local cache using an in-memory
+// existence cache with os.Stat fallback, avoiding reading or base64-encoding files.
+func (m *MediaStore) HasMedia(mediaID string) bool {
+	if m == nil || !IsValidMediaID(mediaID) {
+		return false
+	}
+	m.mu.RLock()
+	_, ok := m.knownFiles[mediaID]
+	m.mu.RUnlock()
+	if ok {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(m.dir, mediaID)); err != nil {
+		return false
+	}
+	m.mu.Lock()
+	if m.knownFiles == nil {
+		m.knownFiles = make(map[string]struct{})
+	}
+	m.knownFiles[mediaID] = struct{}{}
+	m.mu.Unlock()
+	return true
+}
+
 // LoadMedia reads a validated cached meme file and returns its bytes and MIME type.
 func (m *MediaStore) LoadMedia(mediaID string) ([]byte, string, error) {
 	if m == nil {
@@ -243,6 +273,11 @@ func (m *MediaStore) LoadMedia(mediaID string) ([]byte, string, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(m.dir, mediaID))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			m.mu.Lock()
+			delete(m.knownFiles, mediaID)
+			m.mu.Unlock()
+		}
 		return nil, "", err
 	}
 	return data, mimeForMediaID(mediaID), nil
@@ -378,6 +413,31 @@ func isDigits(s string) bool {
 // HasMediaTokens reports whether a canonical string embeds [meme:...] or [face:...] tokens.
 func HasMediaTokens(canonical string) bool {
 	return strings.Contains(canonical, "[meme:") || strings.Contains(canonical, "[face:")
+}
+
+// CanSendCanonical verifies that every [meme:...] token referenced in canonical
+// exists in media without reading file bytes or allocating base64 buffers.
+func CanSendCanonical(canonical string, media *MediaStore) bool {
+	if canonical == "" {
+		return false
+	}
+	rest := canonical
+	for {
+		idx := strings.Index(rest, "[meme:")
+		if idx < 0 {
+			return true
+		}
+		rest = rest[idx+len("[meme:"):]
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return true
+		}
+		mediaID := rest[:end]
+		rest = rest[end+1:]
+		if IsValidMediaID(mediaID) && !media.HasMedia(mediaID) {
+			return false
+		}
+	}
 }
 
 // BuildOutgoingSegments parses a canonical string back into OneBot OutgoingSegments,

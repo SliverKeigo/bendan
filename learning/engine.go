@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"log"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -15,20 +16,27 @@ import (
 )
 
 const (
-	contextWindowSeconds    = 3600
-	recentContextLimit      = 5
-	minSpeakDayMessages     = 30
-	speakTickInterval       = 3 * time.Minute
-	pruneTickInterval       = time.Hour
-	maxLearnPlainRunes      = 150
-	maxLearnLines           = 4
-	memeRepeatThreshold     = 2
-	memeReplyProbability    = 0.20
-	memeReplyCooldownSec    = 90
-	memeSpeakProbability    = 0.30
-	memePopularMinHits      = 3
-	popularMemePoolLimit    = 50
-	maxPopularMemeWeight    = 20
+	contextWindowSeconds = 3600
+	linkWindowSeconds    = 180 // implicit conversational linking window (3 min)
+	repeatWindowSeconds  = 300 // group repeat detection window (5 min)
+	recentContextLimit   = 8
+	minSpeakDayMessages  = 30
+	speakTickInterval    = 3 * time.Minute
+	pruneTickInterval    = time.Hour
+	maxLearnPlainRunes   = 150
+	maxLearnLines        = 4
+	memeRepeatThreshold  = 2
+	memeReplyProbability = 0.20
+	memeReplyCooldownSec = 90
+	memeSpeakProbability = 0.30
+	memePopularMinHits   = 3
+	popularMemePoolLimit = 50
+	maxPopularMemeWeight = 20
+	fuzzyTopContexts     = 5
+	freshnessHalfLifeSec = 7 * 86400.0
+	recentReplyMemory    = 8
+	repeatPenaltyFactor  = 0.10
+	cacheTTLSeconds      = 60
 )
 
 // System replies that must never be learned or treated as bannable corpus items.
@@ -72,11 +80,23 @@ type Engine struct {
 	globalCfg GlobalConfig
 	groupCfgs map[string]GroupConfig
 
+	blMu       sync.RWMutex
+	blEntries  map[string]BlacklistEntry
+	blLoadedAt int64
+
+	ctxIndex         *contextIndex
+	ctxIndexMu       sync.Mutex
+	ctxIndexLoadedAt int64
+
+	recentMu         sync.RWMutex
+	recentBotReplies map[string][]string
+
 	memeMu        sync.Mutex
 	lastMemeReply map[string]int64
 }
 
-// NewEngine constructs a learning Engine and loads initial global configuration.
+// NewEngine constructs a learning Engine and loads initial global configuration,
+// blacklist cache, and inverted context index.
 func NewEngine(ctx context.Context, store Store, media *MediaStore, tok *Tokenizer, isHushed func(string) bool) (*Engine, error) {
 	globalCfg, err := store.GetGlobalConfig(ctx)
 	if err != nil {
@@ -86,16 +106,185 @@ func NewEngine(ctx context.Context, store Store, media *MediaStore, tok *Tokeniz
 	if tok != nil && len(globalCfg.Dictionary) > 0 {
 		_ = tok.SetCustomDict(globalCfg.Dictionary)
 	}
-	return &Engine{
-		store:         store,
-		media:         media,
-		tok:           tok,
-		isHushed:      isHushed,
-		now:           time.Now,
-		globalCfg:     globalCfg,
-		groupCfgs:     make(map[string]GroupConfig),
-		lastMemeReply: make(map[string]int64),
-	}, nil
+	e := &Engine{
+		store:            store,
+		media:            media,
+		tok:              tok,
+		isHushed:         isHushed,
+		now:              time.Now,
+		globalCfg:        globalCfg,
+		groupCfgs:        make(map[string]GroupConfig),
+		blEntries:        make(map[string]BlacklistEntry),
+		ctxIndex:         newContextIndex(),
+		recentBotReplies: make(map[string][]string),
+		lastMemeReply:    make(map[string]int64),
+	}
+	e.refreshBlacklist(ctx)
+	e.refreshContextIndex(ctx)
+	return e, nil
+}
+
+// InvalidateCaches marks the in-memory blacklist and context inverted index stale
+// so they reload cleanly on next access (e.g. after Web UI deletions).
+func (e *Engine) InvalidateCaches() {
+	if e == nil {
+		return
+	}
+	e.blMu.Lock()
+	e.blLoadedAt = 0
+	e.blMu.Unlock()
+
+	e.ctxIndexMu.Lock()
+	e.ctxIndexLoadedAt = 0
+	e.ctxIndexMu.Unlock()
+}
+
+func (e *Engine) refreshBlacklist(ctx context.Context) {
+	entries, err := e.store.ListAllBlacklist(ctx)
+	if err != nil {
+		return
+	}
+	m := make(map[string]BlacklistEntry, len(entries))
+	for _, b := range entries {
+		m[b.Keywords] = b
+	}
+	e.blMu.Lock()
+	e.blEntries = m
+	e.blLoadedAt = time.Now().Unix()
+	e.blMu.Unlock()
+}
+
+func (e *Engine) blacklistView(ctx context.Context) map[string]BlacklistEntry {
+	wallNow := time.Now().Unix()
+	e.blMu.RLock()
+	if e.blLoadedAt > 0 && wallNow-e.blLoadedAt < cacheTTLSeconds {
+		m := e.blEntries
+		e.blMu.RUnlock()
+		return m
+	}
+	e.blMu.RUnlock()
+
+	e.refreshBlacklist(ctx)
+	e.blMu.RLock()
+	m := e.blEntries
+	e.blMu.RUnlock()
+	return m
+}
+
+func isBlacklistedIn(entries map[string]BlacklistEntry, keywords, groupID string) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	b, ok := entries[keywords]
+	if !ok {
+		return false
+	}
+	return b.GlobalBan || slices.Contains(b.BanGroupIDs, groupID)
+}
+
+func (e *Engine) isBlacklisted(ctx context.Context, keywords, groupID string) bool {
+	return isBlacklistedIn(e.blacklistView(ctx), keywords, groupID)
+}
+
+func (e *Engine) recordLocalBan(keywords, groupID string, forceGlobal, globalPromoted bool, nowUnix int64) {
+	e.blMu.Lock()
+	next := make(map[string]BlacklistEntry, len(e.blEntries)+1)
+	for k, v := range e.blEntries {
+		next[k] = v
+	}
+	b := next[keywords]
+	b.Keywords = keywords
+	b.BanGroupIDs = slices.Clone(b.BanGroupIDs)
+	if groupID != "" && !slices.Contains(b.BanGroupIDs, groupID) {
+		b.BanGroupIDs = append(b.BanGroupIDs, groupID)
+	}
+	if forceGlobal || globalPromoted || len(b.BanGroupIDs) >= 2 {
+		b.GlobalBan = true
+	}
+	b.UpdatedAt = nowUnix
+	next[keywords] = b
+	e.blEntries = next
+	e.blLoadedAt = time.Now().Unix()
+	e.blMu.Unlock()
+	e.ctxIndex.RemoveByKeywords(keywords)
+}
+
+func (e *Engine) recordLocalUnban(keywords string) {
+	e.blMu.Lock()
+	next := make(map[string]BlacklistEntry, len(e.blEntries))
+	for k, v := range e.blEntries {
+		if k != keywords {
+			next[k] = v
+		}
+	}
+	e.blEntries = next
+	e.blLoadedAt = time.Now().Unix()
+	e.blMu.Unlock()
+}
+
+func (e *Engine) refreshContextIndex(ctx context.Context) {
+	contexts, err := e.store.ListAllContexts(ctx)
+	if err != nil {
+		return
+	}
+	e.ctxIndex.Rebuild(contexts, e.tok)
+	e.ctxIndexMu.Lock()
+	e.ctxIndexLoadedAt = time.Now().Unix()
+	e.ctxIndexMu.Unlock()
+}
+
+func (e *Engine) ensureContextIndex(ctx context.Context) {
+	wallNow := time.Now().Unix()
+	e.ctxIndexMu.Lock()
+	fresh := e.ctxIndexLoadedAt > 0 && wallNow-e.ctxIndexLoadedAt < cacheTTLSeconds
+	e.ctxIndexMu.Unlock()
+	if !fresh {
+		e.refreshContextIndex(ctx)
+	}
+}
+
+func (e *Engine) noteContextUpserted(ctx context.Context, keywords string, nowUnix int64, maxCount int) {
+	if !strings.ContainsRune(keywords, ' ') || HasMediaTokens(keywords) {
+		return
+	}
+	if e.ctxIndex.TouchKeyword(keywords, nowUnix, maxCount) {
+		return
+	}
+	if cNode, err := e.store.FindContext(ctx, keywords); err == nil && cNode != nil {
+		e.ctxIndex.Upsert(*cNode, e.tok)
+	}
+}
+
+func (e *Engine) recordRecentBotReply(groupID, keywords string) {
+	if groupID == "" || keywords == "" {
+		return
+	}
+	e.recentMu.Lock()
+	list := e.recentBotReplies[groupID]
+	list = append(list, keywords)
+	if len(list) > recentReplyMemory {
+		list = list[len(list)-recentReplyMemory:]
+	}
+	e.recentBotReplies[groupID] = list
+	e.recentMu.Unlock()
+}
+
+func (e *Engine) isRecentBotReply(groupID, keywords string) bool {
+	if groupID == "" || keywords == "" {
+		return false
+	}
+	e.recentMu.RLock()
+	found := slices.Contains(e.recentBotReplies[groupID], keywords)
+	e.recentMu.RUnlock()
+	return found
+}
+
+func freshnessMultiplier(updatedAt, nowUnix int64) float64 {
+	if updatedAt <= 0 || nowUnix <= updatedAt {
+		return 1.0
+	}
+	age := float64(nowUnix - updatedAt)
+	return 0.35 + 0.65*math.Exp(-age/freshnessHalfLifeSec)
 }
 
 // Store exposes the backing store for admin commands and Web UI queries.
@@ -256,16 +445,64 @@ func isAllowedCanonical(canonical string, banWords []string) bool {
 	return true
 }
 
-func sharesKeyword(a, b []string) bool {
+func idfOverlap(a, b []string, tok *Tokenizer) float64 {
 	if len(a) == 0 || len(b) == 0 {
-		return false
+		return 0
 	}
+	shared := 0.0
+	sumA := 0.0
 	for _, x := range a {
+		w := tok.IDF(x)
+		sumA += w
 		if slices.Contains(b, x) {
-			return true
+			shared += w
 		}
 	}
-	return false
+	if shared == 0 {
+		return 0
+	}
+	sumB := 0.0
+	for _, y := range b {
+		sumB += tok.IDF(y)
+	}
+	denom := sumA + sumB - shared
+	if denom <= 0 {
+		return 0
+	}
+	return shared / denom
+}
+
+func selectLinkTarget(cur ChatMessage, recent []ChatMessage, nowTS int64, tok *Tokenizer, isAllowed func(*ChatMessage) bool) *ChatMessage {
+	var best *ChatMessage
+	bestScore := -1.0
+	for i := range recent {
+		cand := &recent[i]
+		// Never link a user's consecutive monologue fragments as a Q&A pair.
+		if cand.UserID == cur.UserID {
+			continue
+		}
+		dt := nowTS - cand.Timestamp
+		if dt < 0 {
+			dt = 0
+		}
+		if dt > linkWindowSeconds {
+			continue
+		}
+		if !isAllowed(cand) {
+			continue
+		}
+		overlap := 0.0
+		if !slices.Equal(cur.KeywordSet, cand.KeywordSet) {
+			overlap = idfOverlap(cur.KeywordSet, cand.KeywordSet, tok)
+		}
+		recency := math.Exp(-float64(dt) / 45.0)
+		score := 2.0*overlap + recency
+		if score > bestScore {
+			bestScore = score
+			best = cand
+		}
+	}
+	return best
 }
 
 // Observe records an eligible group message and updates learned context->answer
@@ -305,8 +542,8 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 	}
 
 	keywords, keywordSet := ComputeKeywords(canonical, plainText, isPureText, e.tok, globalCfg.KeywordsSize)
-	if banned, err := e.store.IsBlacklisted(ctx, keywords, msg.Chat.ID); err != nil || banned {
-		return nil, err
+	if e.isBlacklisted(ctx, keywords, msg.Chat.ID) {
+		return nil, nil
 	}
 
 	ts := msg.Timestamp
@@ -337,38 +574,24 @@ func (e *Engine) Observe(ctx context.Context, msg *platform.Message, botID strin
 		if !isAllowedCanonical(candidate.Canonical, banWords) {
 			return false
 		}
-		bl, err := e.store.IsBlacklisted(ctx, candidate.Keywords, msg.Chat.ID)
-		return err == nil && !bl
+		return !e.isBlacklisted(ctx, candidate.Keywords, msg.Chat.ID)
 	}
 
-	// Link current message to the most relevant prior message before saving cur.
+	// Link current message to the most relevant prior message from another speaker.
 	if msg.ReplyTo != nil && msg.ReplyTo.ID != "" {
 		replied, err := e.store.FindMessageByMessageID(ctx, msg.Chat.ID, msg.ReplyTo.ID)
-		if err == nil && isAllowedMsg(replied) {
+		if err == nil && replied != nil && replied.UserID != cur.UserID && isAllowedMsg(replied) {
 			_, _ = e.store.UpsertLearningPair(ctx, replied.Keywords, cur.Keywords, msg.Chat.ID, cur.Canonical, ts, globalCfg.LearnMaxCount, MaxAnswerVariants)
+			e.noteContextUpserted(ctx, replied.Keywords, ts, globalCfg.LearnMaxCount)
 		}
 	} else {
-		recent, err := e.store.ListRecentGroupMessages(ctx, msg.Chat.ID, ts-contextWindowSeconds, recentContextLimit)
+		recent, err := e.store.ListRecentGroupMessages(ctx, msg.Chat.ID, ts-repeatWindowSeconds, recentContextLimit)
 		if err == nil && len(recent) > 0 {
 			if recent[0].Canonical == cur.Canonical {
 				isRepeat = true
-			} else {
-				var target *ChatMessage
-				for i := range recent {
-					cand := &recent[i]
-					if sharesKeyword(cur.KeywordSet, cand.KeywordSet) &&
-						!slices.Equal(cur.KeywordSet, cand.KeywordSet) &&
-						isAllowedMsg(cand) {
-						target = cand
-						break
-					}
-				}
-				if target == nil && isAllowedMsg(&recent[0]) {
-					target = &recent[0]
-				}
-				if target != nil {
-					_, _ = e.store.UpsertLearningPair(ctx, target.Keywords, cur.Keywords, msg.Chat.ID, cur.Canonical, ts, globalCfg.LearnMaxCount, MaxAnswerVariants)
-				}
+			} else if target := selectLinkTarget(cur, recent, ts, e.tok, isAllowedMsg); target != nil {
+				_, _ = e.store.UpsertLearningPair(ctx, target.Keywords, cur.Keywords, msg.Chat.ID, cur.Canonical, ts, globalCfg.LearnMaxCount, MaxAnswerVariants)
+				e.noteContextUpserted(ctx, target.Keywords, ts, globalCfg.LearnMaxCount)
 			}
 		}
 	}
@@ -428,8 +651,9 @@ func (e *Engine) DecideRepeat(ctx context.Context, obs *Observation, botID strin
 	return cur.Canonical, "learning_repeat", true
 }
 
-// DecideReply selects a learned reply from the context->answer graph using
-// weighted probabilistic sampling. Must only be called when the group is NOT hushed.
+// DecideReply selects a learned reply using two-stage retrieval (exact match
+// followed by inverted-index IDF-weighted Jaccard fuzzy fusion), recency decay,
+// anti-repetition diversity, and meme-battle fallback.
 func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanonical string, ok bool) {
 	if e == nil || obs == nil || obs.IsRepeat {
 		return "", false
@@ -443,22 +667,26 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 	}
 
 	banWords := append(slices.Clone(globalCfg.BanWords), cfg.BanWords...)
+	nowUnix := e.now().Unix()
+	blView := e.blacklistView(ctx)
 
+	answerThreshold := 1
+	crossThreshold := 1
+	if !obs.TargetsBot {
+		answerThreshold = pickWeightedThreshold(cfg.AnswerThreshold, cfg.AnswerThresholdWeights)
+		if len(cur.KeywordSet) >= globalCfg.KeywordsSize && answerThreshold > 1 {
+			answerThreshold--
+		}
+		crossThreshold = globalCfg.CrossGroupThreshold
+	}
+
+	// Stage 1: Exact context match.
+	hadExactCandidates := false
 	ctxNode, err := e.store.FindContext(ctx, cur.Keywords)
 	if err == nil && ctxNode != nil {
-		answerThreshold := 1
-		crossThreshold := 1
-		if !obs.TargetsBot {
-			answerThreshold = pickWeightedThreshold(cfg.AnswerThreshold, cfg.AnswerThresholdWeights)
-			if len(cur.KeywordSet) >= globalCfg.KeywordsSize && answerThreshold > 1 {
-				answerThreshold--
-			}
-			crossThreshold = globalCfg.CrossGroupThreshold
-		}
-
 		candidates, err := e.store.ListCandidateAnswers(ctx, ctxNode.ID, cur.GroupID, answerThreshold, crossThreshold)
 		if err == nil && len(candidates) > 0 {
-			filtered := make([]ChatAnswer, 0, len(candidates))
+			scored := make([]scoredAnswer, 0, len(candidates))
 			for _, cand := range candidates {
 				if len(cand.Messages) == 0 {
 					continue
@@ -466,14 +694,20 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 				if !isAllowedCanonical(cand.Messages[0], banWords) {
 					continue
 				}
-				if banned, err := e.store.IsBlacklisted(ctx, cand.Keywords, cur.GroupID); err != nil || banned {
+				if isBlacklistedIn(blView, cand.Keywords, cur.GroupID) {
 					continue
 				}
-				filtered = append(filtered, cand)
+				scored = append(scored, scoredAnswer{
+					keywords:  cand.Keywords,
+					support:   float64(max(cand.Count, 1)),
+					updatedAt: cand.UpdatedAt,
+					messages:  cand.Messages,
+				})
 			}
-			if len(filtered) > 0 {
-				if chosen, picked := weightedSelectAnswer(filtered, obs.TargetsBot); picked {
-					if msg, ok := e.pickSendableVariant(chosen.Messages, banWords); ok {
+			if len(scored) > 0 {
+				hadExactCandidates = true
+				if chosen, picked := e.weightedSelectScored(scored, cur.GroupID, nowUnix, obs.TargetsBot); picked {
+					if msg, ok := e.pickSendableVariant(chosen.messages, banWords); ok {
 						return msg, true
 					}
 				}
@@ -481,14 +715,131 @@ func (e *Engine) DecideReply(ctx context.Context, obs *Observation) (replyCanoni
 		}
 	}
 
+	// Stage 2: Fuzzy inverted-index retrieval with cross-context answer fusion
+	// when exact context lookup had no eligible candidates.
+	if !hadExactCandidates && len(cur.KeywordSet) >= fuzzyMinSharedTokens {
+		if msg, ok := e.decideFuzzyReply(ctx, obs, answerThreshold, crossThreshold, banWords, blView, nowUnix); ok {
+			return msg, true
+		}
+	}
+
+	// Stage 3: Meme battle fallback when a group member sends a meme.
 	if strings.Contains(cur.Canonical, "[meme:") {
 		return e.decideMemeBattleReply(ctx, obs, ctxNode, banWords)
 	}
 	return "", false
 }
 
+type scoredAnswer struct {
+	keywords  string
+	support   float64
+	updatedAt int64
+	messages  []string
+}
+
+func (e *Engine) decideFuzzyReply(ctx context.Context, obs *Observation, answerThreshold, crossThreshold int, banWords []string, blView map[string]BlacklistEntry, nowUnix int64) (string, bool) {
+	cur := obs.Message
+	e.ensureContextIndex(ctx)
+	matches := e.ctxIndex.SearchFuzzy(cur.KeywordSet, cur.Keywords, e.tok, fuzzyTopContexts)
+	if len(matches) == 0 {
+		return "", false
+	}
+
+	ids := make([]int64, len(matches))
+	simByCtx := make(map[int64]float64, len(matches))
+	for i, m := range matches {
+		ids[i] = m.contextID
+		simByCtx[m.contextID] = m.similarity
+	}
+
+	rawAnswers, err := e.store.ListCandidateAnswersBatch(ctx, ids, cur.GroupID, 1, crossThreshold)
+	if err != nil || len(rawAnswers) == 0 {
+		return "", false
+	}
+
+	// Fuse identical answers across overlapping contexts so corroborating count=1
+	// contexts combine into strong support without lowering precision.
+	fusedByKW := make(map[string]*scoredAnswer, len(rawAnswers))
+	order := make([]string, 0, len(rawAnswers))
+	for _, cand := range rawAnswers {
+		if len(cand.Messages) == 0 || !isAllowedCanonical(cand.Messages[0], banWords) {
+			continue
+		}
+		if isBlacklistedIn(blView, cand.Keywords, cur.GroupID) {
+			continue
+		}
+		sim := simByCtx[cand.ContextID]
+		if sim <= 0 {
+			continue
+		}
+		contrib := float64(max(cand.Count, 1)) * sim
+		if existing, ok := fusedByKW[cand.Keywords]; ok {
+			existing.support += contrib
+			if cand.UpdatedAt > existing.updatedAt {
+				existing.updatedAt = cand.UpdatedAt
+			}
+			for _, m := range cand.Messages {
+				if len(existing.messages) < MaxAnswerVariants && !slices.Contains(existing.messages, m) {
+					existing.messages = append(existing.messages, m)
+				}
+			}
+		} else {
+			fusedByKW[cand.Keywords] = &scoredAnswer{
+				keywords:  cand.Keywords,
+				support:   contrib,
+				updatedAt: cand.UpdatedAt,
+				messages:  slices.Clone(cand.Messages),
+			}
+			order = append(order, cand.Keywords)
+		}
+	}
+
+	minSupport := float64(max(answerThreshold, 2))
+	if obs.TargetsBot {
+		minSupport = fuzzyMinSimilarity
+	}
+	eligible := make([]scoredAnswer, 0, len(order))
+	for _, kw := range order {
+		sa := fusedByKW[kw]
+		if sa.support >= minSupport {
+			eligible = append(eligible, *sa)
+		}
+	}
+	if len(eligible) == 0 {
+		return "", false
+	}
+	chosen, picked := e.weightedSelectScored(eligible, cur.GroupID, nowUnix, obs.TargetsBot)
+	if !picked {
+		return "", false
+	}
+	return e.pickSendableVariant(chosen.messages, banWords)
+}
+
 func isPureMemeCanonical(s string) bool {
-	return strings.HasPrefix(s, "[meme:") && strings.HasSuffix(s, "]") && stripMediaTokens(s) == ""
+	if !strings.HasPrefix(s, "[meme:") || !strings.HasSuffix(s, "]") {
+		return false
+	}
+	// Zero-allocation check that s consists solely of [meme:...]/[face:...] tokens and whitespace.
+	rest := s
+	for rest != "" {
+		i := 0
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\n' || rest[i] == '\r') {
+			i++
+		}
+		rest = rest[i:]
+		if rest == "" {
+			return true
+		}
+		if !strings.HasPrefix(rest, "[meme:") && !strings.HasPrefix(rest, "[face:") {
+			return false
+		}
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return false
+		}
+		rest = rest[end+1:]
+	}
+	return true
 }
 
 func (e *Engine) isMemeReplyCoolingDown(groupID string, nowUnix int64) bool {
@@ -545,7 +896,14 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 	if err != nil || len(popular) == 0 {
 		return "", false
 	}
-	filtered := make([]ChatAnswer, 0, len(popular))
+	blView := e.blacklistView(ctx)
+	var filtBuf [64]PopularMeme
+	var filtered []PopularMeme
+	if len(popular) <= len(filtBuf) {
+		filtered = filtBuf[:0]
+	} else {
+		filtered = make([]PopularMeme, 0, len(popular))
+	}
 	for _, cand := range popular {
 		if !isPureMemeCanonical(cand.Keywords) || cand.Keywords == excludeCanonical {
 			continue
@@ -553,10 +911,10 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 		if !isAllowedCanonical(cand.Keywords, banWords) {
 			continue
 		}
-		if banned, err := e.store.IsBlacklisted(ctx, cand.Keywords, groupID); err != nil || banned {
+		if isBlacklistedIn(blView, cand.Keywords, groupID) {
 			continue
 		}
-		if _, ok := e.pickSendableVariant([]string{cand.Keywords}, banWords); !ok {
+		if !CanSendCanonical(cand.Keywords, e.media) {
 			continue
 		}
 		filtered = append(filtered, cand)
@@ -565,7 +923,8 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 		return "", false
 	}
 	if len(preferred) > 0 {
-		matched := make([]ChatAnswer, 0, len(filtered))
+		var matchBuf [64]PopularMeme
+		matched := matchBuf[:0]
 		for _, cand := range filtered {
 			if _, ok := preferred[cand.Keywords]; ok {
 				matched = append(matched, cand)
@@ -575,33 +934,49 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 			filtered = matched
 		}
 	}
-	chosen, ok := weightedPickPopularMeme(filtered)
+	chosen, ok := e.weightedPickPopularMeme(filtered, groupID, e.now().Unix())
 	if !ok {
 		return "", false
 	}
 	return chosen.Keywords, true
 }
 
-func weightedPickPopularMeme(candidates []ChatAnswer) (ChatAnswer, bool) {
+func (e *Engine) weightedPickPopularMeme(candidates []PopularMeme, groupID string, nowUnix int64) (PopularMeme, bool) {
 	if len(candidates) == 0 {
-		return ChatAnswer{}, false
+		return PopularMeme{}, false
 	}
-	total := 0
-	weights := make([]int, len(candidates))
+	var wBuf [64]float64
+	var weights []float64
+	if len(candidates) <= len(wBuf) {
+		weights = wBuf[:len(candidates)]
+	} else {
+		weights = make([]float64, len(candidates))
+	}
+	e.recentMu.RLock()
+	recent := e.recentBotReplies[groupID]
+	total := 0.0
 	for i, c := range candidates {
-		w := min(max(c.Count, 1), maxPopularMemeWeight)
+		w := float64(min(max(c.Count, 1), maxPopularMemeWeight))
+		w *= freshnessMultiplier(c.UpdatedAt, nowUnix)
+		if len(recent) > 0 && slices.Contains(recent, c.Keywords) {
+			w *= repeatPenaltyFactor
+		}
 		weights[i] = w
 		total += w
 	}
-	r := rand.IntN(total)
-	acc := 0
+	e.recentMu.RUnlock()
+	if total <= 0 {
+		return candidates[0], true
+	}
+	r := rand.Float64() * total
+	acc := 0.0
 	for i, w := range weights {
 		acc += w
 		if r < acc {
 			return candidates[i], true
 		}
 	}
-	return candidates[0], true
+	return candidates[len(candidates)-1], true
 }
 
 func pickWeightedThreshold(base int, weights []int) int {
@@ -632,45 +1007,78 @@ func pickWeightedThreshold(base int, weights []int) int {
 	return max(base, 1)
 }
 
-func weightedSelectAnswer(candidates []ChatAnswer, targetsBot bool) (ChatAnswer, bool) {
-	sumCount := 0.0
-	for _, c := range candidates {
-		sumCount += float64(max(c.Count, 1))
+func (e *Engine) weightedSelectScored(candidates []scoredAnswer, groupID string, nowUnix int64, targetsBot bool) (scoredAnswer, bool) {
+	var rawBuf [16]float64
+	var rawWeights []float64
+	if len(candidates) <= len(rawBuf) {
+		rawWeights = rawBuf[:len(candidates)]
+	} else {
+		rawWeights = make([]float64, len(candidates))
 	}
-	if sumCount <= 0 {
-		return ChatAnswer{}, false
+	sumWeight := 0.0
+	for i, c := range candidates {
+		w := max(c.support, 0.5) * freshnessMultiplier(c.updatedAt, nowUnix)
+		if e.isRecentBotReply(groupID, c.keywords) {
+			w *= repeatPenaltyFactor
+		}
+		rawWeights[i] = w
+		sumWeight += w
+	}
+	if sumWeight <= 0 {
+		return scoredAnswer{}, false
 	}
 
-	weights := make([]float64, len(candidates))
+	var probBuf [16]float64
+	var probs []float64
+	if len(candidates) <= len(probBuf) {
+		probs = probBuf[:len(candidates)]
+	} else {
+		probs = make([]float64, len(candidates))
+	}
 	totalProb := 0.0
 	for i, c := range candidates {
-		cnt := float64(max(c.Count, 1))
-		// Fix upstream bug: when count==1 (e.g. direct @bot mention), 1 - 1/1 == 0
-		// previously prevented replying at all.
+		cnt := max(c.support, 0.5)
 		confidence := 1.0 - 1.0/cnt
-		if cnt == 1 && targetsBot {
-			confidence = 0.5
+		if cnt <= 1.0 {
+			if targetsBot {
+				confidence = 0.5 * min(cnt, 1.0)
+			} else {
+				confidence = 0
+			}
 		}
-		p := (cnt / sumCount) * confidence
-		weights[i] = p
+		p := (rawWeights[i] / sumWeight) * confidence
+		probs[i] = p
 		totalProb += p
+	}
+	if totalProb <= 0 {
+		return scoredAnswer{}, false
 	}
 
 	silentProb := max(1.0-totalProb, 0.0)
 	draw := rand.Float64() * (totalProb + silentProb)
 	acc := 0.0
-	for i, p := range weights {
+	for i, p := range probs {
 		acc += p
 		if draw < acc {
 			return candidates[i], true
 		}
 	}
-	return ChatAnswer{}, false
+	return scoredAnswer{}, false
 }
 
 func (e *Engine) pickSendableVariant(variants, banWords []string) (string, bool) {
 	if len(variants) == 0 {
 		return "", false
+	}
+	if len(variants) == 1 {
+		v := variants[0]
+		if !isAllowedCanonical(v, banWords) {
+			return "", false
+		}
+		if HasMediaTokens(v) && !CanSendCanonical(v, e.media) {
+			return "", false
+		}
+		return v, true
 	}
 	perm := rand.Perm(len(variants))
 	for _, idx := range perm {
@@ -678,10 +1086,8 @@ func (e *Engine) pickSendableVariant(variants, banWords []string) (string, bool)
 		if !isAllowedCanonical(v, banWords) {
 			continue
 		}
-		if HasMediaTokens(v) {
-			if _, err := BuildOutgoingSegments(v, e.media); err != nil {
-				continue
-			}
+		if HasMediaTokens(v) && !CanSendCanonical(v, e.media) {
+			continue
 		}
 		return v, true
 	}
@@ -689,7 +1095,7 @@ func (e *Engine) pickSendableVariant(variants, banWords []string) (string, bool)
 }
 
 // RecordBotSent logs a bot-sent learning/repeat/speak message so ban, repeat
-// cooldown, and proactive speak-up stay accurate.
+// cooldown, diversity memory, and proactive speak-up stay accurate.
 func (e *Engine) RecordBotSent(ctx context.Context, groupID, botID, messageID, canonical string) {
 	if e == nil || groupID == "" || canonical == "" {
 		return
@@ -701,6 +1107,7 @@ func (e *Engine) RecordBotSent(ctx context.Context, groupID, botID, messageID, c
 		plainText = stripMediaTokens(canonical)
 	}
 	keywords, kwSet := ComputeKeywords(canonical, plainText, isPureText, e.tok, globalCfg.KeywordsSize)
+	e.recordRecentBotReply(groupID, keywords)
 	_ = e.store.SaveMessage(ctx, ChatMessage{
 		GroupID:    groupID,
 		UserID:     botID,
@@ -751,21 +1158,34 @@ func (e *Engine) BanFromMessage(ctx context.Context, groupID, botID, replyMessag
 	if err != nil || target == nil || isSystemPhrase(target.Canonical) {
 		return "", "", false, false, err
 	}
-	globalPromoted, err = e.store.BanKeywords(ctx, target.Keywords, groupID, false, e.now().Unix())
+	nowUnix := e.now().Unix()
+	globalPromoted, err = e.store.BanKeywords(ctx, target.Keywords, groupID, false, nowUnix)
 	if err != nil {
 		return "", "", false, false, err
 	}
+	e.recordLocalBan(target.Keywords, groupID, false, globalPromoted, nowUnix)
 	return target.Keywords, target.MessageID, globalPromoted, true, nil
 }
 
 // BanKeyword explicitly bans a keyword/phrase in a group (or globally).
 func (e *Engine) BanKeyword(ctx context.Context, keywords, groupID string, forceGlobal bool) (bool, error) {
-	return e.store.BanKeywords(ctx, strings.TrimSpace(keywords), groupID, forceGlobal, e.now().Unix())
+	kw := strings.TrimSpace(keywords)
+	nowUnix := e.now().Unix()
+	globalPromoted, err := e.store.BanKeywords(ctx, kw, groupID, forceGlobal, nowUnix)
+	if err == nil {
+		e.recordLocalBan(kw, groupID, forceGlobal, globalPromoted, nowUnix)
+	}
+	return globalPromoted, err
 }
 
 // UnbanKeyword removes a keyword from the blacklist.
 func (e *Engine) UnbanKeyword(ctx context.Context, keywords string) (bool, error) {
-	return e.store.UnbanKeywords(ctx, strings.TrimSpace(keywords))
+	kw := strings.TrimSpace(keywords)
+	removed, err := e.store.UnbanKeywords(ctx, kw)
+	if err == nil && removed {
+		e.recordLocalUnban(kw)
+	}
+	return removed, err
 }
 
 // PlanSpeak evaluates active groups and returns a proactive warm-up speaking plan
@@ -783,41 +1203,39 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 	nowUnix := now.Unix()
 	todayUnix := startOfDayUnix(now)
 
-	byGroup, err := e.store.ListMessagesSince(ctx, todayUnix, minSpeakDayMessages)
-	if err != nil || len(byGroup) == 0 {
+	summaries, err := e.store.ListActiveGroupSummaries(ctx, todayUnix, minSpeakDayMessages, 5)
+	if err != nil || len(summaries) == 0 {
 		return "", nil, "", false
 	}
 
 	type groupActivity struct {
-		groupID  string
-		messages []ChatMessage // sorted newest first
-		rate     float64
+		summary GroupActivitySummary
+		rate    float64
 	}
-	ranked := make([]groupActivity, 0, len(byGroup))
-	for gid, msgs := range byGroup {
-		if len(msgs) < minSpeakDayMessages {
+	ranked := make([]groupActivity, 0, len(summaries))
+	for _, s := range summaries {
+		if s.MessageCount < minSpeakDayMessages {
 			continue
 		}
 		// Fix upstream division-by-zero bug when all timestamps are identical.
-		duration := msgs[0].Timestamp - msgs[len(msgs)-1].Timestamp
+		duration := s.NewestTS - s.OldestTS
 		if duration < 1 {
 			duration = 1
 		}
 		ranked = append(ranked, groupActivity{
-			groupID:  gid,
-			messages: msgs,
-			rate:     float64(len(msgs)) / float64(duration),
+			summary: s,
+			rate:    float64(s.MessageCount) / float64(duration),
 		})
 	}
 	slices.SortFunc(ranked, func(a, b groupActivity) int {
 		if c := cmp.Compare(b.rate, a.rate); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.groupID, b.groupID)
+		return cmp.Compare(a.summary.GroupID, b.summary.GroupID)
 	})
 
 	for _, ga := range ranked {
-		gid := ga.groupID
+		gid := ga.summary.GroupID
 		if e.isHushed != nil && e.isHushed(gid) {
 			continue
 		}
@@ -826,12 +1244,12 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 			continue
 		}
 
-		newest := ga.messages[0]
-		oldest := ga.messages[len(ga.messages)-1]
+		newestTS := ga.summary.NewestTS
+		oldestTS := ga.summary.OldestTS
 		lastBotCanonical := ""
 		if botID != "" {
 			if lastBot, err := e.store.FindLatestBotMessage(ctx, gid, botID); err == nil && lastBot != nil {
-				if lastBot.Timestamp >= newest.Timestamp {
+				if lastBot.Timestamp >= newestTS {
 					continue
 				}
 				if nowUnix-lastBot.Timestamp < int64(cfg.SpeakMinInterval) {
@@ -841,9 +1259,9 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 			}
 		}
 
-		duration := max(newest.Timestamp-oldest.Timestamp, int64(1))
-		avgInterval := float64(duration) / float64(len(ga.messages))
-		silentTime := float64(nowUnix - newest.Timestamp)
+		duration := max(newestTS-oldestTS, int64(1))
+		avgInterval := float64(duration) / float64(ga.summary.MessageCount)
+		silentTime := float64(nowUnix - newestTS)
 		if silentTime < avgInterval*float64(cfg.SpeakThreshold) {
 			continue
 		}
@@ -864,11 +1282,11 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 				if err != nil || len(answers) == 0 {
 					continue
 				}
-				chosen, ok := pickSpeakAnswer(answers, todayUnix)
+				chosen, ok := e.pickSpeakAnswer(answers, gid, nowUnix)
 				if !ok {
 					continue
 				}
-				if banned, err := e.store.IsBlacklisted(ctx, chosen.Keywords, gid); err != nil || banned {
+				if e.isBlacklisted(ctx, chosen.Keywords, gid) {
 					continue
 				}
 				text, ok := e.pickSendableVariant(chosen.Messages, banWords)
@@ -888,11 +1306,11 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 					if err != nil || len(nextAnswers) == 0 {
 						break
 					}
-					nextChosen, ok := pickSpeakAnswer(nextAnswers, todayUnix)
+					nextChosen, ok := e.pickSpeakAnswer(nextAnswers, gid, nowUnix)
 					if !ok {
 						break
 					}
-					if banned, err := e.store.IsBlacklisted(ctx, nextChosen.Keywords, gid); err != nil || banned {
+					if e.isBlacklisted(ctx, nextChosen.Keywords, gid) {
 						break
 					}
 					nextText, ok := e.pickSendableVariant(nextChosen.Messages, banWords)
@@ -926,11 +1344,10 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 		// Fix upstream empty-slice poke crash: only pick from non-bot recent speakers if non-empty.
 		poke := ""
 		if rand.Float64() < cfg.SpeakPokeProbability {
-			limit := min(5, len(ga.messages))
-			speakers := make([]string, 0, limit)
-			for _, m := range ga.messages[:limit] {
-				if m.UserID != "" && m.UserID != botID && !slices.Contains(speakers, m.UserID) {
-					speakers = append(speakers, m.UserID)
+			speakers := make([]string, 0, len(ga.summary.RecentSpeakers))
+			for _, uid := range ga.summary.RecentSpeakers {
+				if uid != "" && uid != botID && !slices.Contains(speakers, uid) {
+					speakers = append(speakers, uid)
 				}
 			}
 			if len(speakers) > 0 {
@@ -942,13 +1359,22 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 	return "", nil, "", false
 }
 
-func pickSpeakAnswer(answers []ChatAnswer, todayUnix int64) (ChatAnswer, bool) {
-	total := 0
-	weights := make([]int, len(answers))
+func (e *Engine) pickSpeakAnswer(answers []ChatAnswer, groupID string, nowUnix int64) (ChatAnswer, bool) {
+	if len(answers) == 0 {
+		return ChatAnswer{}, false
+	}
+	var wBuf [16]float64
+	var weights []float64
+	if len(answers) <= len(wBuf) {
+		weights = wBuf[:len(answers)]
+	} else {
+		weights = make([]float64, len(answers))
+	}
+	total := 0.0
 	for i, a := range answers {
-		w := max(a.Count, 1)
-		if a.UpdatedAt >= todayUnix {
-			w++
+		w := float64(max(a.Count, 1)) * freshnessMultiplier(a.UpdatedAt, nowUnix)
+		if e.isRecentBotReply(groupID, a.Keywords) {
+			w *= repeatPenaltyFactor
 		}
 		weights[i] = w
 		total += w
@@ -956,15 +1382,15 @@ func pickSpeakAnswer(answers []ChatAnswer, todayUnix int64) (ChatAnswer, bool) {
 	if total <= 0 {
 		return ChatAnswer{}, false
 	}
-	r := rand.IntN(total)
-	acc := 0
+	r := rand.Float64() * total
+	acc := 0.0
 	for i, w := range weights {
 		acc += w
 		if r < acc {
 			return answers[i], true
 		}
 	}
-	return answers[0], true
+	return answers[len(answers)-1], true
 }
 
 // SendCanonical sends a canonical message (plain text, faces, and/or cached memes)

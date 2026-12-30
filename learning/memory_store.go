@@ -8,30 +8,53 @@ import (
 	"sync"
 )
 
+type answerLookupKey struct {
+	contextID int64
+	groupID   string
+	keywords  string
+}
+
+type memeHitStat struct {
+	total     int
+	updatedAt int64
+}
+
 // MemoryStore is a concurrency-safe in-memory implementation of Store used for
 // offline unit tests, property tests, and fallback environments.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	globalCfg    GlobalConfig
-	groupCfgs    map[string]GroupConfig
-	messages     []ChatMessage
-	contexts     map[int64]*ChatContext
-	ctxByKeyword map[string]int64
-	answers      map[int64]*ChatAnswer
-	blacklist    map[string]*BlacklistEntry
-	nextID       int64
+	mu            sync.RWMutex
+	globalCfg     GlobalConfig
+	groupCfgs     map[string]GroupConfig
+	messages      []ChatMessage
+	msgsByGroup   map[string][]ChatMessage // kept sorted by (Timestamp ASC, ID ASC)
+	contexts      map[int64]*ChatContext
+	hotContexts   map[int64]*ChatContext // contexts with Count >= 2 for O(|Hot|) speak queries
+	ctxByKeyword  map[string]int64
+	answers       map[int64]*ChatAnswer
+	answersByCtx  map[int64][]*ChatAnswer
+	answerByKey   map[answerLookupKey]*ChatAnswer
+	kwGroupCounts map[string]map[string]int
+	popularMemes  map[string]map[string]*memeHitStat
+	blacklist     map[string]*BlacklistEntry
+	nextID        int64
 }
 
 // NewMemoryStore initializes an empty MemoryStore with default configuration.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		globalCfg:    DefaultGlobalConfig(),
-		groupCfgs:    make(map[string]GroupConfig),
-		contexts:     make(map[int64]*ChatContext),
-		ctxByKeyword: make(map[string]int64),
-		answers:      make(map[int64]*ChatAnswer),
-		blacklist:    make(map[string]*BlacklistEntry),
-		nextID:       1,
+		globalCfg:     DefaultGlobalConfig(),
+		groupCfgs:     make(map[string]GroupConfig),
+		msgsByGroup:   make(map[string][]ChatMessage),
+		contexts:      make(map[int64]*ChatContext),
+		hotContexts:   make(map[int64]*ChatContext),
+		ctxByKeyword:  make(map[string]int64),
+		answers:       make(map[int64]*ChatAnswer),
+		answersByCtx:  make(map[int64][]*ChatAnswer),
+		answerByKey:   make(map[answerLookupKey]*ChatAnswer),
+		kwGroupCounts: make(map[string]map[string]int),
+		popularMemes:  make(map[string]map[string]*memeHitStat),
+		blacklist:     make(map[string]*BlacklistEntry),
+		nextID:        1,
 	}
 }
 
@@ -117,15 +140,30 @@ func (m *MemoryStore) SaveMessage(_ context.Context, msg ChatMessage) error {
 	msg.ID = m.allocID()
 	msg.KeywordSet = slices.Clone(msg.KeywordSet)
 	m.messages = append(m.messages, msg)
+
+	gList := m.msgsByGroup[msg.GroupID]
+	if len(gList) == 0 || msg.Timestamp >= gList[len(gList)-1].Timestamp {
+		m.msgsByGroup[msg.GroupID] = append(gList, msg)
+	} else {
+		idx := len(gList)
+		for idx > 0 && (gList[idx-1].Timestamp > msg.Timestamp || (gList[idx-1].Timestamp == msg.Timestamp && gList[idx-1].ID > msg.ID)) {
+			idx--
+		}
+		gList = append(gList, ChatMessage{})
+		copy(gList[idx+1:], gList[idx:])
+		gList[idx] = msg
+		m.msgsByGroup[msg.GroupID] = gList
+	}
 	return nil
 }
 
 func (m *MemoryStore) FindMessageByMessageID(_ context.Context, groupID, messageID string) (*ChatMessage, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for i := len(m.messages) - 1; i >= 0; i-- {
-		msg := m.messages[i]
-		if msg.GroupID == groupID && msg.MessageID == messageID {
+	gList := m.msgsByGroup[groupID]
+	for i := len(gList) - 1; i >= 0; i-- {
+		msg := gList[i]
+		if msg.MessageID == messageID {
 			cp := msg
 			cp.KeywordSet = slices.Clone(msg.KeywordSet)
 			return &cp, nil
@@ -137,51 +175,61 @@ func (m *MemoryStore) FindMessageByMessageID(_ context.Context, groupID, message
 func (m *MemoryStore) FindLatestBotMessage(_ context.Context, groupID, botUserID string) (*ChatMessage, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var best *ChatMessage
-	for i := range m.messages {
-		msg := &m.messages[i]
-		if msg.GroupID == groupID && msg.UserID == botUserID {
-			if best == nil || msg.Timestamp > best.Timestamp || (msg.Timestamp == best.Timestamp && msg.ID > best.ID) {
-				cp := *msg
-				cp.KeywordSet = slices.Clone(msg.KeywordSet)
-				best = &cp
-			}
+	gList := m.msgsByGroup[groupID]
+	for i := len(gList) - 1; i >= 0; i-- {
+		msg := gList[i]
+		if msg.UserID == botUserID {
+			cp := msg
+			cp.KeywordSet = slices.Clone(msg.KeywordSet)
+			return &cp, nil
 		}
 	}
-	return best, nil
+	return nil, nil
 }
 
 func (m *MemoryStore) ListRecentGroupMessages(_ context.Context, groupID string, sinceUnix int64, limit int) ([]ChatMessage, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var out []ChatMessage
-	for _, msg := range m.messages {
-		if msg.GroupID == groupID && msg.Timestamp >= sinceUnix {
-			cp := msg
-			cp.KeywordSet = slices.Clone(msg.KeywordSet)
-			out = append(out, cp)
-		}
+	gList := m.msgsByGroup[groupID]
+	if len(gList) == 0 {
+		return nil, nil
 	}
-	slices.SortFunc(out, func(a, b ChatMessage) int {
-		if c := cmp.Compare(b.Timestamp, a.Timestamp); c != 0 {
-			return c
+	capHint := len(gList)
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	out := make([]ChatMessage, 0, capHint)
+	for i := len(gList) - 1; i >= 0; i-- {
+		msg := gList[i]
+		if msg.Timestamp < sinceUnix {
+			break
 		}
-		return cmp.Compare(b.ID, a.ID)
-	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+		cp := msg
+		cp.KeywordSet = slices.Clone(msg.KeywordSet)
+		out = append(out, cp)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
 
-func (m *MemoryStore) HasBotSentRecently(ctx context.Context, groupID, botUserID, canonical string, sinceUnix int64, limit int) (bool, error) {
-	recent, err := m.ListRecentGroupMessages(ctx, groupID, sinceUnix, limit)
-	if err != nil {
-		return false, err
-	}
-	for _, msg := range recent {
+func (m *MemoryStore) HasBotSentRecently(_ context.Context, groupID, botUserID, canonical string, sinceUnix int64, limit int) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	gList := m.msgsByGroup[groupID]
+	checked := 0
+	for i := len(gList) - 1; i >= 0; i-- {
+		msg := gList[i]
+		if msg.Timestamp < sinceUnix {
+			break
+		}
 		if msg.UserID == botUserID && msg.Canonical == canonical {
 			return true, nil
+		}
+		checked++
+		if limit > 0 && checked >= limit {
+			break
 		}
 	}
 	return false, nil
@@ -191,27 +239,63 @@ func (m *MemoryStore) ListMessagesSince(_ context.Context, sinceUnix int64, minG
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	grouped := make(map[string][]ChatMessage)
-	for _, msg := range m.messages {
-		if msg.Timestamp >= sinceUnix {
-			cp := msg
-			cp.KeywordSet = slices.Clone(msg.KeywordSet)
-			grouped[msg.GroupID] = append(grouped[msg.GroupID], cp)
-		}
-	}
-	for gid, list := range grouped {
-		if len(list) < minGroupMessages {
-			delete(grouped, gid)
+	for gid, gList := range m.msgsByGroup {
+		if len(gList) < minGroupMessages {
 			continue
 		}
-		slices.SortFunc(list, func(a, b ChatMessage) int {
-			if c := cmp.Compare(b.Timestamp, a.Timestamp); c != 0 {
-				return c
-			}
-			return cmp.Compare(b.ID, a.ID)
-		})
+		// Count matching tail messages first.
+		start := len(gList)
+		for start > 0 && gList[start-1].Timestamp >= sinceUnix {
+			start--
+		}
+		cnt := len(gList) - start
+		if cnt < minGroupMessages {
+			continue
+		}
+		list := make([]ChatMessage, cnt)
+		for i := 0; i < cnt; i++ {
+			cp := gList[len(gList)-1-i]
+			cp.KeywordSet = slices.Clone(cp.KeywordSet)
+			list[i] = cp
+		}
 		grouped[gid] = list
 	}
 	return grouped, nil
+}
+
+func (m *MemoryStore) ListActiveGroupSummaries(_ context.Context, sinceUnix int64, minGroupMessages, recentSpeakerLimit int) ([]GroupActivitySummary, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []GroupActivitySummary
+	for gid, gList := range m.msgsByGroup {
+		if len(gList) < minGroupMessages {
+			continue
+		}
+		start := len(gList)
+		for start > 0 && gList[start-1].Timestamp >= sinceUnix {
+			start--
+		}
+		cnt := len(gList) - start
+		if cnt < minGroupMessages {
+			continue
+		}
+		limit := recentSpeakerLimit
+		if limit <= 0 || limit > cnt {
+			limit = cnt
+		}
+		speakers := make([]string, limit)
+		for i := 0; i < limit; i++ {
+			speakers[i] = gList[len(gList)-1-i].UserID
+		}
+		out = append(out, GroupActivitySummary{
+			GroupID:        gid,
+			MessageCount:   cnt,
+			OldestTS:       gList[start].Timestamp,
+			NewestTS:       gList[len(gList)-1].Timestamp,
+			RecentSpeakers: speakers,
+		})
+	}
+	return out, nil
 }
 
 func (m *MemoryStore) PruneMessagesBefore(_ context.Context, beforeUnix int64) (int64, error) {
@@ -227,7 +311,85 @@ func (m *MemoryStore) PruneMessagesBefore(_ context.Context, beforeUnix int64) (
 		kept = append(kept, msg)
 	}
 	m.messages = kept
+	for gid, gList := range m.msgsByGroup {
+		cut := 0
+		for cut < len(gList) && gList[cut].Timestamp < beforeUnix {
+			cut++
+		}
+		if cut == len(gList) {
+			delete(m.msgsByGroup, gid)
+		} else if cut > 0 {
+			m.msgsByGroup[gid] = append([]ChatMessage(nil), gList[cut:]...)
+		}
+	}
 	return removed, nil
+}
+
+func (m *MemoryStore) rebuildPopularMemesLocked() {
+	m.popularMemes = make(map[string]map[string]*memeHitStat)
+	for _, a := range m.answers {
+		if !isPureMemeCanonical(a.Keywords) {
+			continue
+		}
+		gm := m.popularMemes[a.GroupID]
+		if gm == nil {
+			gm = make(map[string]*memeHitStat)
+			m.popularMemes[a.GroupID] = gm
+		}
+		st := gm[a.Keywords]
+		if st == nil {
+			st = &memeHitStat{}
+			gm[a.Keywords] = st
+		}
+		st.total += a.Count
+		if a.UpdatedAt > st.updatedAt {
+			st.updatedAt = a.UpdatedAt
+		}
+	}
+}
+
+func (m *MemoryStore) removeAnswerLocked(a *ChatAnswer) {
+	delete(m.answers, a.ID)
+	delete(m.answerByKey, answerLookupKey{contextID: a.ContextID, groupID: a.GroupID, keywords: a.Keywords})
+
+	if list := m.answersByCtx[a.ContextID]; len(list) > 0 {
+		for i, item := range list {
+			if item.ID == a.ID {
+				list[i] = list[len(list)-1]
+				list = list[:len(list)-1]
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(m.answersByCtx, a.ContextID)
+		} else {
+			m.answersByCtx[a.ContextID] = list
+		}
+	}
+
+	if gm := m.kwGroupCounts[a.Keywords]; gm != nil {
+		gm[a.GroupID]--
+		if gm[a.GroupID] <= 0 {
+			delete(gm, a.GroupID)
+		}
+		if len(gm) == 0 {
+			delete(m.kwGroupCounts, a.Keywords)
+		}
+	}
+
+	if isPureMemeCanonical(a.Keywords) {
+		if gm := m.popularMemes[a.GroupID]; gm != nil {
+			if st := gm[a.Keywords]; st != nil {
+				st.total -= a.Count
+				if st.total <= 0 {
+					delete(gm, a.Keywords)
+				}
+			}
+			if len(gm) == 0 {
+				delete(m.popularMemes, a.GroupID)
+			}
+		}
+	}
 }
 
 func (m *MemoryStore) UpsertLearningPair(_ context.Context, contextKeywords, answerKeywords, groupID, answerCanonical string, nowUnix int64, maxCount, maxVariants int) (int, error) {
@@ -245,26 +407,46 @@ func (m *MemoryStore) UpsertLearningPair(_ context.Context, contextKeywords, ans
 			c.Count++
 		}
 		c.UpdatedAt = nowUnix
-	}
-
-	for _, a := range m.answers {
-		if a.ContextID == ctxID && a.GroupID == groupID && a.Keywords == answerKeywords {
-			if maxCount <= 0 || a.Count < maxCount {
-				a.Count++
-			}
-			a.UpdatedAt = nowUnix
-			if !slices.Contains(a.Messages, answerCanonical) {
-				a.Messages = append(a.Messages, answerCanonical)
-				if maxVariants > 0 && len(a.Messages) > maxVariants {
-					a.Messages = a.Messages[len(a.Messages)-maxVariants:]
-				}
-			}
-			return a.Count, nil
+		if c.Count >= 2 {
+			m.hotContexts[ctxID] = c
 		}
 	}
 
+	key := answerLookupKey{contextID: ctxID, groupID: groupID, keywords: answerKeywords}
+	if a, exists := m.answerByKey[key]; exists {
+		delta := 0
+		if maxCount <= 0 || a.Count < maxCount {
+			a.Count++
+			delta = 1
+		}
+		a.UpdatedAt = nowUnix
+		if !slices.Contains(a.Messages, answerCanonical) {
+			a.Messages = append(a.Messages, answerCanonical)
+			if maxVariants > 0 && len(a.Messages) > maxVariants {
+				a.Messages = a.Messages[len(a.Messages)-maxVariants:]
+			}
+		}
+		if isPureMemeCanonical(answerKeywords) {
+			gm := m.popularMemes[groupID]
+			if gm == nil {
+				gm = make(map[string]*memeHitStat)
+				m.popularMemes[groupID] = gm
+			}
+			st := gm[answerKeywords]
+			if st == nil {
+				st = &memeHitStat{}
+				gm[answerKeywords] = st
+			}
+			st.total += delta
+			if nowUnix > st.updatedAt {
+				st.updatedAt = nowUnix
+			}
+		}
+		return a.Count, nil
+	}
+
 	aid := m.allocID()
-	m.answers[aid] = &ChatAnswer{
+	a := &ChatAnswer{
 		ID:        aid,
 		ContextID: ctxID,
 		GroupID:   groupID,
@@ -272,6 +454,33 @@ func (m *MemoryStore) UpsertLearningPair(_ context.Context, contextKeywords, ans
 		Count:     1,
 		UpdatedAt: nowUnix,
 		Messages:  []string{answerCanonical},
+	}
+	m.answers[aid] = a
+	m.answerByKey[key] = a
+	m.answersByCtx[ctxID] = append(m.answersByCtx[ctxID], a)
+
+	gm := m.kwGroupCounts[answerKeywords]
+	if gm == nil {
+		gm = make(map[string]int)
+		m.kwGroupCounts[answerKeywords] = gm
+	}
+	gm[groupID]++
+
+	if isPureMemeCanonical(answerKeywords) {
+		pm := m.popularMemes[groupID]
+		if pm == nil {
+			pm = make(map[string]*memeHitStat)
+			m.popularMemes[groupID] = pm
+		}
+		st := pm[answerKeywords]
+		if st == nil {
+			st = &memeHitStat{}
+			pm[answerKeywords] = st
+		}
+		st.total++
+		if nowUnix > st.updatedAt {
+			st.updatedAt = nowUnix
+		}
 	}
 	return 1, nil
 }
@@ -282,15 +491,25 @@ func (m *MemoryStore) CapLearnCounts(_ context.Context, maxCount int) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, c := range m.contexts {
+	for id, c := range m.contexts {
 		if c.Count > maxCount {
 			c.Count = maxCount
+			if c.Count < 2 {
+				delete(m.hotContexts, id)
+			}
 		}
 	}
+	cappedMeme := false
 	for _, a := range m.answers {
 		if a.Count > maxCount {
 			a.Count = maxCount
+			if isPureMemeCanonical(a.Keywords) {
+				cappedMeme = true
+			}
 		}
+	}
+	if cappedMeme {
+		m.rebuildPopularMemesLocked()
 	}
 	return nil
 }
@@ -306,30 +525,55 @@ func (m *MemoryStore) FindContext(_ context.Context, keywords string) (*ChatCont
 	return &cp, nil
 }
 
-func (m *MemoryStore) ListCandidateAnswers(_ context.Context, contextID int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error) {
+func (m *MemoryStore) ListAllContexts(context.Context) ([]ChatContext, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-
-	kwGroups := make(map[string]map[string]struct{})
-	for _, a := range m.answers {
-		g := kwGroups[a.Keywords]
-		if g == nil {
-			g = make(map[string]struct{})
-			kwGroups[a.Keywords] = g
-		}
-		g[a.GroupID] = struct{}{}
+	out := make([]ChatContext, 0, len(m.contexts))
+	for _, c := range m.contexts {
+		out = append(out, *c)
 	}
+	return out, nil
+}
 
-	var out []ChatAnswer
-	for _, a := range m.answers {
-		if a.ContextID != contextID || a.Count < minCount {
+func (m *MemoryStore) collectCandidatesLocked(contextID int64, groupID string, minCount, crossGroupThreshold int, out []ChatAnswer) []ChatAnswer {
+	for _, a := range m.answersByCtx[contextID] {
+		if a.Count < minCount {
 			continue
 		}
-		if a.GroupID == groupID || len(kwGroups[a.Keywords]) >= crossGroupThreshold {
+		if a.GroupID == groupID || len(m.kwGroupCounts[a.Keywords]) >= crossGroupThreshold {
 			cp := *a
 			cp.Messages = slices.Clone(a.Messages)
 			out = append(out, cp)
 		}
+	}
+	return out
+}
+
+func (m *MemoryStore) ListCandidateAnswers(_ context.Context, contextID int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.collectCandidatesLocked(contextID, groupID, minCount, crossGroupThreshold, nil)
+	slices.SortFunc(out, func(a, b ChatAnswer) int {
+		if c := cmp.Compare(b.Count, a.Count); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.UpdatedAt, a.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) ListCandidateAnswersBatch(_ context.Context, contextIDs []int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error) {
+	if len(contextIDs) == 0 {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []ChatAnswer
+	for _, cid := range contextIDs {
+		out = m.collectCandidatesLocked(cid, groupID, minCount, crossGroupThreshold, out)
 	}
 	slices.SortFunc(out, func(a, b ChatAnswer) int {
 		if c := cmp.Compare(b.Count, a.Count); c != 0 {
@@ -346,8 +590,12 @@ func (m *MemoryStore) ListCandidateAnswers(_ context.Context, contextID int64, g
 func (m *MemoryStore) ListSpeakContexts(_ context.Context, minCount, limit int) ([]ChatContext, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	source := m.contexts
+	if minCount >= 2 {
+		source = m.hotContexts
+	}
 	var out []ChatContext
-	for _, c := range m.contexts {
+	for _, c := range source {
 		if c.Count >= minCount {
 			out = append(out, *c)
 		}
@@ -365,8 +613,8 @@ func (m *MemoryStore) ListGroupAnswersForContext(_ context.Context, contextID in
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []ChatAnswer
-	for _, a := range m.answers {
-		if a.ContextID == contextID && a.GroupID == groupID && a.Count >= minCount {
+	for _, a := range m.answersByCtx[contextID] {
+		if a.GroupID == groupID && a.Count >= minCount {
 			cp := *a
 			cp.Messages = slices.Clone(a.Messages)
 			out = append(out, cp)
@@ -378,41 +626,26 @@ func (m *MemoryStore) ListGroupAnswersForContext(_ context.Context, contextID in
 	return out, nil
 }
 
-func (m *MemoryStore) ListPopularMemes(_ context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error) {
+func (m *MemoryStore) ListPopularMemes(_ context.Context, groupID string, minTotalHits, limit int) ([]PopularMeme, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-
-	type agg struct {
-		total     int
-		updatedAt int64
+	gm := m.popularMemes[groupID]
+	if len(gm) == 0 {
+		return nil, nil
 	}
-	byKey := make(map[string]agg)
-	for _, a := range m.answers {
-		if a.GroupID != groupID || !isPureMemeCanonical(a.Keywords) {
-			continue
-		}
-		cur := byKey[a.Keywords]
-		cur.total += a.Count
-		if a.UpdatedAt > cur.updatedAt {
-			cur.updatedAt = a.UpdatedAt
-		}
-		byKey[a.Keywords] = cur
-	}
-
-	var out []ChatAnswer
-	for kw, st := range byKey {
+	out := make([]PopularMeme, 0, len(gm))
+	for kw, st := range gm {
 		if st.total < minTotalHits {
 			continue
 		}
-		out = append(out, ChatAnswer{
+		out = append(out, PopularMeme{
 			GroupID:   groupID,
 			Keywords:  kw,
 			Count:     st.total,
 			UpdatedAt: st.updatedAt,
-			Messages:  []string{kw},
 		})
 	}
-	slices.SortFunc(out, func(a, b ChatAnswer) int {
+	slices.SortFunc(out, func(a, b PopularMeme) int {
 		if c := cmp.Compare(b.Count, a.Count); c != 0 {
 			return c
 		}
@@ -437,6 +670,18 @@ func (m *MemoryStore) IsBlacklisted(_ context.Context, keywords, groupID string)
 	return b.GlobalBan || slices.Contains(b.BanGroupIDs, groupID), nil
 }
 
+func (m *MemoryStore) ListAllBlacklist(context.Context) ([]BlacklistEntry, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]BlacklistEntry, 0, len(m.blacklist))
+	for _, b := range m.blacklist {
+		cp := *b
+		cp.BanGroupIDs = slices.Clone(b.BanGroupIDs)
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) BanKeywords(_ context.Context, keywords, groupID string, forceGlobal bool, nowUnix int64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -453,18 +698,22 @@ func (m *MemoryStore) BanKeywords(_ context.Context, keywords, groupID string, f
 	}
 	b.UpdatedAt = nowUnix
 
-	for id, a := range m.answers {
+	var toRemove []*ChatAnswer
+	for _, a := range m.answers {
 		if a.Keywords == keywords && (b.GlobalBan || groupID == "" || a.GroupID == groupID) {
-			delete(m.answers, id)
+			toRemove = append(toRemove, a)
 		}
+	}
+	for _, a := range toRemove {
+		m.removeAnswerLocked(a)
 	}
 	if ctxID, exists := m.ctxByKeyword[keywords]; exists {
 		delete(m.ctxByKeyword, keywords)
 		delete(m.contexts, ctxID)
-		for id, a := range m.answers {
-			if a.ContextID == ctxID {
-				delete(m.answers, id)
-			}
+		delete(m.hotContexts, ctxID)
+		ctxAnswers := slices.Clone(m.answersByCtx[ctxID])
+		for _, a := range ctxAnswers {
+			m.removeAnswerLocked(a)
 		}
 	}
 	return b.GlobalBan, nil
@@ -608,6 +857,19 @@ func (m *MemoryStore) DeleteMessageByID(_ context.Context, id int64) error {
 	for i, msg := range m.messages {
 		if msg.ID == id {
 			m.messages = append(m.messages[:i], m.messages[i+1:]...)
+			if gList := m.msgsByGroup[msg.GroupID]; len(gList) > 0 {
+				for j, gm := range gList {
+					if gm.ID == id {
+						gList = append(gList[:j], gList[j+1:]...)
+						break
+					}
+				}
+				if len(gList) == 0 {
+					delete(m.msgsByGroup, msg.GroupID)
+				} else {
+					m.msgsByGroup[msg.GroupID] = gList
+				}
+			}
 			return nil
 		}
 	}
@@ -620,11 +882,11 @@ func (m *MemoryStore) DeleteContextByID(_ context.Context, id int64) error {
 	if c, ok := m.contexts[id]; ok {
 		delete(m.ctxByKeyword, c.Keywords)
 		delete(m.contexts, id)
+		delete(m.hotContexts, id)
 	}
-	for aid, a := range m.answers {
-		if a.ContextID == id {
-			delete(m.answers, aid)
-		}
+	ctxAnswers := slices.Clone(m.answersByCtx[id])
+	for _, a := range ctxAnswers {
+		m.removeAnswerLocked(a)
 	}
 	return nil
 }
@@ -632,7 +894,9 @@ func (m *MemoryStore) DeleteContextByID(_ context.Context, id int64) error {
 func (m *MemoryStore) DeleteAnswerByID(_ context.Context, id int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.answers, id)
+	if a, ok := m.answers[id]; ok {
+		m.removeAnswerLocked(a)
+	}
 	return nil
 }
 

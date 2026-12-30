@@ -492,10 +492,16 @@ func (s *webServer) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
 		err = s.engine.Store().DeleteMessageByID(ctx, id)
 	case "context":
 		err = s.engine.Store().DeleteContextByID(ctx, id)
+		if err == nil {
+			s.engine.InvalidateCaches()
+		}
 	case "answer":
 		err = s.engine.Store().DeleteAnswerByID(ctx, id)
 	case "blacklist":
 		err = s.engine.Store().DeleteBlacklistByID(ctx, id)
+		if err == nil {
+			s.engine.InvalidateCaches()
+		}
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的删除类型"})
 		return

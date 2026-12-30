@@ -258,6 +258,50 @@ func (s *PostgresStore) ListMessagesSince(ctx context.Context, sinceUnix int64, 
 	return byGroup, nil
 }
 
+func (s *PostgresStore) ListActiveGroupSummaries(ctx context.Context, sinceUnix int64, minGroupMessages, recentSpeakerLimit int) ([]GroupActivitySummary, error) {
+	if recentSpeakerLimit < 1 {
+		recentSpeakerLimit = 5
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH active AS (
+			SELECT group_id,
+			       COUNT(*)::int AS msg_count,
+			       MIN(ts) AS oldest_ts,
+			       MAX(ts) AS newest_ts
+			FROM bendan_lc_messages
+			WHERE ts >= $1
+			GROUP BY group_id
+			HAVING COUNT(*) >= $2
+		)
+		SELECT a.group_id,
+		       a.msg_count,
+		       a.oldest_ts,
+		       a.newest_ts,
+		       COALESCE((
+		           SELECT ARRAY(
+		               SELECT m.user_id
+		               FROM bendan_lc_messages m
+		               WHERE m.group_id = a.group_id AND m.ts >= $1
+		               ORDER BY m.ts DESC, m.id DESC
+		               LIMIT $3
+		           )
+		       ), '{}'::text[]) AS recent_speakers
+		FROM active a`, sinceUnix, minGroupMessages, recentSpeakerLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GroupActivitySummary
+	for rows.Next() {
+		var g GroupActivitySummary
+		if err := rows.Scan(&g.GroupID, &g.MessageCount, &g.OldestTS, &g.NewestTS, &g.RecentSpeakers); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) PruneMessagesBefore(ctx context.Context, beforeUnix int64) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM bendan_lc_messages WHERE ts < $1`, beforeUnix)
 	if err != nil {
@@ -362,6 +406,23 @@ func (s *PostgresStore) FindContext(ctx context.Context, keywords string) (*Chat
 	return &c, nil
 }
 
+func (s *PostgresStore) ListAllContexts(ctx context.Context) ([]ChatContext, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, keywords, count, updated_at FROM bendan_lc_contexts`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatContext
+	for rows.Next() {
+		var c ChatContext
+		if err := rows.Scan(&c.ID, &c.Keywords, &c.Count, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 func scanAnswerRows(rows pgx.Rows, withContextKeywords bool) ([]ChatAnswer, error) {
 	defer rows.Close()
 	var out []ChatAnswer
@@ -388,13 +449,34 @@ func (s *PostgresStore) ListCandidateAnswers(ctx context.Context, contextID int6
 		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.updated_at, a.messages
 		FROM bendan_lc_answers a
 		WHERE a.context_id = $1 AND a.count >= $2 AND (
-			a.group_id = $3 OR a.keywords IN (
-				SELECT keywords FROM bendan_lc_answers
-				GROUP BY keywords
-				HAVING COUNT(DISTINCT group_id) >= $4
-			)
+			a.group_id = $3 OR (
+				SELECT COUNT(DISTINCT a2.group_id)
+				FROM bendan_lc_answers a2
+				WHERE a2.keywords = a.keywords
+			) >= $4
 		)
 		ORDER BY a.count DESC, a.updated_at DESC`, contextID, minCount, groupID, crossGroupThreshold)
+	if err != nil {
+		return nil, err
+	}
+	return scanAnswerRows(rows, false)
+}
+
+func (s *PostgresStore) ListCandidateAnswersBatch(ctx context.Context, contextIDs []int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error) {
+	if len(contextIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.id, a.context_id, a.group_id, a.keywords, a.count, a.updated_at, a.messages
+		FROM bendan_lc_answers a
+		WHERE a.context_id = ANY($1) AND a.count >= $2 AND (
+			a.group_id = $3 OR (
+				SELECT COUNT(DISTINCT a2.group_id)
+				FROM bendan_lc_answers a2
+				WHERE a2.keywords = a.keywords
+			) >= $4
+		)
+		ORDER BY a.count DESC, a.updated_at DESC`, contextIDs, minCount, groupID, crossGroupThreshold)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +516,7 @@ func (s *PostgresStore) ListGroupAnswersForContext(ctx context.Context, contextI
 	return scanAnswerRows(rows, false)
 }
 
-func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error) {
+func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]PopularMeme, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT keywords, SUM(count)::int AS total_hits, MAX(updated_at) AS last_updated
 		FROM bendan_lc_answers
@@ -447,7 +529,7 @@ func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, mi
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ChatAnswer
+	var out []PopularMeme
 	for rows.Next() {
 		var kw string
 		var totalHits int
@@ -458,12 +540,11 @@ func (s *PostgresStore) ListPopularMemes(ctx context.Context, groupID string, mi
 		if !isPureMemeCanonical(kw) {
 			continue
 		}
-		out = append(out, ChatAnswer{
+		out = append(out, PopularMeme{
 			GroupID:   groupID,
 			Keywords:  kw,
 			Count:     totalHits,
 			UpdatedAt: updatedAt,
-			Messages:  []string{kw},
 		})
 	}
 	return out, rows.Err()
@@ -487,6 +568,25 @@ func (s *PostgresStore) IsBlacklisted(ctx context.Context, keywords, groupID str
 	var groups []string
 	_ = json.Unmarshal(rawGroups, &groups)
 	return slices.Contains(groups, groupID), nil
+}
+
+func (s *PostgresStore) ListAllBlacklist(ctx context.Context) ([]BlacklistEntry, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, keywords, global_ban, ban_group_ids, updated_at FROM bendan_lc_blacklist`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlacklistEntry
+	for rows.Next() {
+		var b BlacklistEntry
+		var rawGroups []byte
+		if err := rows.Scan(&b.ID, &b.Keywords, &b.GlobalBan, &rawGroups, &b.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(rawGroups, &b.BanGroupIDs)
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 func (s *PostgresStore) BanKeywords(ctx context.Context, keywords, groupID string, forceGlobal bool, nowUnix int64) (bool, error) {

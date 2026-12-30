@@ -19,7 +19,7 @@ import (
 	"github.com/sxyazi/bendan/platform"
 )
 
-func makeTestPNG(t *testing.T, r, g, b uint8) []byte {
+func makeTestPNG(t testing.TB, r, g, b uint8) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
 	img.Set(0, 0, color.RGBA{R: r, G: g, B: b, A: 255})
@@ -789,5 +789,221 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 	}
 	if !sawMeme || !sawText {
 		t.Fatalf("PlanSpeak diversity failed: sawMeme=%v sawText=%v", sawMeme, sawText)
+	}
+}
+
+func TestSmartContextLinkingAndMonologueFilter(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, nil, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTS := int64(1_798_000_000)
+	// 1. Same user monologue across consecutive lines must NOT create a learned pair.
+	_, _ = engine.Observe(ctx, &platform.Message{
+		ID: "mono-1", Chat: platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u1"}, Text: "我刚才打开电脑", Timestamp: baseTS,
+	}, "bot", false)
+	_, _ = engine.Observe(ctx, &platform.Message{
+		ID: "mono-2", Chat: platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u1"}, Text: "发现显卡驱动崩了", Timestamp: baseTS + 2,
+	}, "bot", false)
+	if st, _ := store.Stats(ctx); st.Answers != 0 {
+		t.Fatalf("same-user monologue created %d bogus answer pairs, want 0", st.Answers)
+	}
+
+	// 2. Stale cross-topic gap (> 180s) must NOT link implicitly.
+	_, _ = engine.Observe(ctx, &platform.Message{
+		ID: "stale-1", Chat: platform.Chat{ID: "g1", Kind: "group"},
+		Sender: platform.User{ID: "u2"}, Text: "大家早上好呀", Timestamp: baseTS + 300,
+	}, "bot", false)
+	if st, _ := store.Stats(ctx); st.Answers != 0 {
+		t.Fatalf("stale >180s message created %d bogus answer pairs, want 0", st.Answers)
+	}
+
+	// 3. Interleaved two-thread conversation links by topic continuity rather than blindly picking recent[0].
+	ts2 := baseTS + 1000
+	obsBF, _ := engine.Observe(ctx, &platform.Message{
+		ID: "bf-1", Chat: platform.Chat{ID: "g2", Kind: "group"},
+		Sender: platform.User{ID: "u1"}, Text: "今晚战地亚眠服务器走起吗", Timestamp: ts2,
+	}, "bot", false)
+	obsFood, _ := engine.Observe(ctx, &platform.Message{
+		ID: "food-1", Chat: platform.Chat{ID: "g2", Kind: "group"},
+		Sender: platform.User{ID: "u2"}, Text: "今天外卖奶茶打折真便宜", Timestamp: ts2 + 5,
+	}, "bot", false)
+	_, _ = engine.Observe(ctx, &platform.Message{
+		ID: "bf-2", Chat: platform.Chat{ID: "g2", Kind: "group"},
+		Sender: platform.User{ID: "u3"}, Text: "战地亚眠服务器延迟挺低的我来了", Timestamp: ts2 + 8,
+	}, "bot", false)
+
+	cNode, err := store.FindContext(ctx, obsBF.Message.Keywords)
+	if err != nil || cNode == nil {
+		t.Fatalf("expected interleaved BF reply to link to %q, context not found", obsBF.Message.Keywords)
+	}
+	ans, err := store.ListGroupAnswersForContext(ctx, cNode.ID, "g2", 1)
+	foundUnderBF := false
+	for _, a := range ans {
+		if len(a.Messages) > 0 && strings.Contains(a.Messages[0], "延迟挺低的") {
+			foundUnderBF = true
+		}
+	}
+	if err != nil || !foundUnderBF {
+		t.Fatalf("interleaved reply did not link under BF context: %#v (err=%v)", ans, err)
+	}
+	if foodCtx, _ := store.FindContext(ctx, obsFood.Message.Keywords); foodCtx != nil {
+		if foodAns, _ := store.ListGroupAnswersForContext(ctx, foodCtx.ID, "g2", 1); len(foodAns) > 0 {
+			t.Fatalf("interleaved BF reply wrongly linked under unrelated food context: %#v", foodAns)
+		}
+	}
+}
+
+func TestFuzzyInvertedIndexAndAnswerFusion(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, nil, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTS := int64(1_798_000_000)
+	engine.now = func() time.Time { return time.Unix(baseTS+60, 0) }
+
+	// Seed 4 overlapping contexts, each ONLY count=1 (would NEVER trigger exact match without @bot).
+	for i, ck := range []string{"战地 今晚 一起", "战地 今晚 走起", "战地 今晚 有空", "战地 今晚 行动"} {
+		_, _ = store.UpsertLearningPair(ctx, ck, "上号开黑！", "g1", "上号开黑！", baseTS+int64(i), 6, MaxAnswerVariants)
+	}
+	engine.InvalidateCaches()
+
+	// Unseen wording "战地 今晚 开黑" should fuse the 4 overlapping count=1 contexts and reply!
+	obs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u1",
+			Canonical: "今晚战地开黑吗", PlainText: "今晚战地开黑吗",
+			Keywords: "战地 今晚 开黑", KeywordSet: []string{"战地", "今晚", "开黑"},
+			IsPureText: true, Timestamp: baseTS + 60,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: false,
+	}
+	replied := false
+	for i := 0; i < 60; i++ {
+		if msg, ok := engine.DecideReply(ctx, obs); ok && msg == "上号开黑！" {
+			replied = true
+			break
+		}
+	}
+	if !replied {
+		t.Fatal("fuzzy inverted-index fusion failed to match corroborating overlapping contexts")
+	}
+
+	// Single shared keyword must NOT trigger fuzzy match (preserves high precision).
+	singleOverlapObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u1",
+			Canonical: "战地显卡驱动崩溃", PlainText: "战地显卡驱动崩溃",
+			Keywords: "战地 显卡 驱动", KeywordSet: []string{"战地", "显卡", "驱动"},
+			IsPureText: true, Timestamp: baseTS + 61,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: true,
+	}
+	for i := 0; i < 30; i++ {
+		if msg, ok := engine.DecideReply(ctx, singleOverlapObs); ok {
+			t.Fatalf("single-token overlap falsely triggered fuzzy reply: %q", msg)
+		}
+	}
+
+	// Banning the answer must immediately block it via in-memory blacklist cache.
+	_, _ = engine.BanKeyword(ctx, "上号开黑！", "g1", false)
+	for i := 0; i < 30; i++ {
+		if msg, ok := engine.DecideReply(ctx, obs); ok {
+			t.Fatalf("banned answer still returned after BanKeyword: %q", msg)
+		}
+	}
+}
+
+func TestFreshnessAndAntiRepetitionDiversity(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tok, err := NewTokenizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(ctx, store, nil, tok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowTS := int64(1_798_000_000)
+	staleTS := nowTS - 30*86400
+	engine.now = func() time.Time { return time.Unix(nowTS, 0) }
+
+	// Seed two equal-count answers under the same context: one fresh, one 30 days stale.
+	for i := 0; i < 5; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "新鲜度测试", "新鲜回复", "g1", "新鲜回复", nowTS, 6, MaxAnswerVariants)
+		_, _ = store.UpsertLearningPair(ctx, "新鲜度测试", "陈旧回复", "g1", "陈旧回复", staleTS, 6, MaxAnswerVariants)
+	}
+	obs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u1", Canonical: "新鲜度测试", PlainText: "新鲜度测试",
+			Keywords: "新鲜度测试", IsPureText: true, Timestamp: nowTS,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: true,
+	}
+
+	freshHits, staleHits := 0, 0
+	for i := 0; i < 300; i++ {
+		if msg, ok := engine.DecideReply(ctx, obs); ok {
+			if msg == "新鲜回复" {
+				freshHits++
+			} else if msg == "陈旧回复" {
+				staleHits++
+			}
+		}
+	}
+	if freshHits <= staleHits {
+		t.Fatalf("expected fresh answer to outrank stale answer: fresh=%d stale=%d", freshHits, staleHits)
+	}
+
+	// Now seed two equally fresh answers and record bot just sent ansA -> ansB must dominate.
+	for i := 0; i < 5; i++ {
+		_, _ = store.UpsertLearningPair(ctx, "多样性测试", "答案甲", "g1", "答案甲", nowTS, 6, MaxAnswerVariants)
+		_, _ = store.UpsertLearningPair(ctx, "多样性测试", "答案乙", "g1", "答案乙", nowTS, 6, MaxAnswerVariants)
+	}
+	engine.RecordBotSent(ctx, "g1", "bot", "b-1", "答案甲")
+	divObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g1", UserID: "u1", Canonical: "多样性测试", PlainText: "多样性测试",
+			Keywords: "多样性测试", IsPureText: true, Timestamp: nowTS + 1,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g1"),
+		TargetsBot: true,
+	}
+	hitsA, hitsB := 0, 0
+	for i := 0; i < 300; i++ {
+		if msg, ok := engine.DecideReply(ctx, divObs); ok {
+			if msg == "答案甲" {
+				hitsA++
+			} else if msg == "答案乙" {
+				hitsB++
+			}
+		}
+	}
+	if hitsB < hitsA*3 {
+		t.Fatalf("anti-repetition penalty too weak: recent(甲)=%d fresh(乙)=%d", hitsA, hitsB)
 	}
 }

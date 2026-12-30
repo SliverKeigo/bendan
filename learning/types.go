@@ -205,6 +205,24 @@ type GroupStats struct {
 	Blacklist int64 `json:"blacklist"`
 }
 
+// PopularMeme summarizes a group's recurring pure-meme answer aggregated across contexts.
+type PopularMeme struct {
+	GroupID   string
+	Keywords  string
+	Count     int
+	UpdatedAt int64
+}
+
+// GroupActivitySummary summarizes a group's recent daily chat volume and speakers
+// for proactive warm-up evaluation without loading full message rows.
+type GroupActivitySummary struct {
+	GroupID        string
+	MessageCount   int
+	OldestTS       int64
+	NewestTS       int64
+	RecentSpeakers []string
+}
+
 // PageResult wraps paginated query results for the Web UI.
 type PageResult[T any] struct {
 	Items []T   `json:"items"`
@@ -226,17 +244,21 @@ type Store interface {
 	ListRecentGroupMessages(ctx context.Context, groupID string, sinceUnix int64, limit int) ([]ChatMessage, error)
 	HasBotSentRecently(ctx context.Context, groupID, botUserID, canonical string, sinceUnix int64, limit int) (bool, error)
 	ListMessagesSince(ctx context.Context, sinceUnix int64, minGroupMessages int) (map[string][]ChatMessage, error)
+	ListActiveGroupSummaries(ctx context.Context, sinceUnix int64, minGroupMessages, recentSpeakerLimit int) ([]GroupActivitySummary, error)
 	PruneMessagesBefore(ctx context.Context, beforeUnix int64) (int64, error)
 
 	UpsertLearningPair(ctx context.Context, contextKeywords, answerKeywords, groupID, answerCanonical string, nowUnix int64, maxCount, maxVariants int) (int, error)
 	CapLearnCounts(ctx context.Context, maxCount int) error
 	FindContext(ctx context.Context, keywords string) (*ChatContext, error)
+	ListAllContexts(ctx context.Context) ([]ChatContext, error)
 	ListCandidateAnswers(ctx context.Context, contextID int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error)
+	ListCandidateAnswersBatch(ctx context.Context, contextIDs []int64, groupID string, minCount, crossGroupThreshold int) ([]ChatAnswer, error)
 	ListSpeakContexts(ctx context.Context, minCount, limit int) ([]ChatContext, error)
 	ListGroupAnswersForContext(ctx context.Context, contextID int64, groupID string, minCount int) ([]ChatAnswer, error)
-	ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]ChatAnswer, error)
+	ListPopularMemes(ctx context.Context, groupID string, minTotalHits, limit int) ([]PopularMeme, error)
 
 	IsBlacklisted(ctx context.Context, keywords, groupID string) (bool, error)
+	ListAllBlacklist(ctx context.Context) ([]BlacklistEntry, error)
 	BanKeywords(ctx context.Context, keywords, groupID string, forceGlobal bool, nowUnix int64) (globalPromoted bool, err error)
 	UnbanKeywords(ctx context.Context, keywords string) (bool, error)
 

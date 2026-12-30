@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -67,13 +68,18 @@ func loadBaseIDF() (map[string]float64, float64) {
 	return baseIDFMap, baseIDFMedian
 }
 
+type tokenizerState struct {
+	seg      gse.Segmenter
+	stopMap  map[string]bool
+	userDict []string
+}
+
 // Tokenizer wraps pure-Go gse segmentation and deterministic TF-IDF keyword extraction.
 type Tokenizer struct {
-	mu       sync.RWMutex
-	seg      gse.Segmenter
+	reloadMu sync.Mutex
+	state    atomic.Pointer[tokenizerState]
 	idf      map[string]float64
 	median   float64
-	userDict []string
 }
 
 // NewTokenizer initializes a pure-Go gse segmenter using embedded Simplified Chinese
@@ -90,12 +96,27 @@ func NewTokenizer(customDict []string) (*Tokenizer, error) {
 		return nil, err
 	}
 	idf, median := loadBaseIDF()
-	return &Tokenizer{
+	t := &Tokenizer{
+		idf:    idf,
+		median: median,
+	}
+	t.state.Store(&tokenizerState{
 		seg:      seg,
-		idf:      idf,
-		median:   median,
+		stopMap:  seg.StopWordMap,
 		userDict: slices.Clone(customDict),
-	}, nil
+	})
+	return t, nil
+}
+
+// IDF returns the inverse document frequency weight of word (defaulting to the corpus median).
+func (t *Tokenizer) IDF(word string) float64 {
+	if t == nil {
+		return 6.0
+	}
+	if v, ok := t.idf[word]; ok {
+		return v
+	}
+	return t.median
 }
 
 func buildSegmenter(customDict []string) (gse.Segmenter, error) {
@@ -131,10 +152,10 @@ func (t *Tokenizer) SetCustomDict(words []string) error {
 		cleaned = append(cleaned, w)
 	}
 
-	t.mu.RLock()
-	unchanged := slices.Equal(t.userDict, cleaned)
-	t.mu.RUnlock()
-	if unchanged {
+	t.reloadMu.Lock()
+	defer t.reloadMu.Unlock()
+
+	if cur := t.state.Load(); cur != nil && slices.Equal(cur.userDict, cleaned) {
 		return nil
 	}
 
@@ -142,10 +163,11 @@ func (t *Tokenizer) SetCustomDict(words []string) error {
 	if err != nil {
 		return err
 	}
-	t.mu.Lock()
-	t.seg = seg
-	t.userDict = cleaned
-	t.mu.Unlock()
+	t.state.Store(&tokenizerState{
+		seg:      seg,
+		stopMap:  seg.StopWordMap,
+		userDict: cleaned,
+	})
 	return nil
 }
 
@@ -175,13 +197,24 @@ func (t *Tokenizer) ExtractKeywords(plainText string, topK int) []string {
 		return nil
 	}
 
-	t.mu.RLock()
-	tokens := t.seg.Cut(plainText, true)
-	stopMap := t.seg.StopWordMap
-	t.mu.RUnlock()
+	st := t.state.Load()
+	if st == nil {
+		return nil
+	}
+	tokens := st.seg.Cut(plainText, true)
+	stopMap := st.stopMap
 
-	freq := make(map[string]float64, len(tokens))
-	total := 0.0
+	// Fast stack-allocated path for typical short chat messages (<= 16 unique tokens),
+	// avoiding heap map allocation while preserving exact TF-IDF scoring.
+	type tokenFreq struct {
+		word  string
+		count int
+	}
+	var small [16]tokenFreq
+	smallLen := 0
+	var spill map[string]int
+	total := 0
+
 	for _, w := range tokens {
 		w = strings.TrimSpace(w)
 		if !isMeaningfulToken(w) {
@@ -190,23 +223,63 @@ func (t *Tokenizer) ExtractKeywords(plainText string, topK int) []string {
 		if stopMap != nil && stopMap[w] {
 			continue
 		}
-		freq[w]++
 		total++
+		if spill != nil {
+			spill[w]++
+			continue
+		}
+		found := false
+		for i := 0; i < smallLen; i++ {
+			if small[i].word == w {
+				small[i].count++
+				found = true
+				break
+			}
+		}
+		if !found {
+			if smallLen < len(small) {
+				small[smallLen] = tokenFreq{word: w, count: 1}
+				smallLen++
+			} else {
+				spill = make(map[string]int, len(small)*2)
+				for i := 0; i < smallLen; i++ {
+					spill[small[i].word] = small[i].count
+				}
+				spill[w] = 1
+			}
+		}
 	}
-	if len(freq) == 0 || total == 0 {
+	if total == 0 {
 		return nil
 	}
 
-	scored := make([]scoredWord, 0, len(freq))
-	for w, count := range freq {
-		idfVal, ok := t.idf[w]
-		if !ok {
-			idfVal = t.median
+	invTotal := 1.0 / float64(total)
+	var scoredBuf [16]scoredWord
+	var scored []scoredWord
+	if spill == nil {
+		scored = scoredBuf[:smallLen]
+		for i := 0; i < smallLen; i++ {
+			idfVal, ok := t.idf[small[i].word]
+			if !ok {
+				idfVal = t.median
+			}
+			scored[i] = scoredWord{
+				word:  small[i].word,
+				score: float64(small[i].count) * invTotal * idfVal,
+			}
 		}
-		scored = append(scored, scoredWord{
-			word:  w,
-			score: (count / total) * idfVal,
-		})
+	} else {
+		scored = make([]scoredWord, 0, len(spill))
+		for w, count := range spill {
+			idfVal, ok := t.idf[w]
+			if !ok {
+				idfVal = t.median
+			}
+			scored = append(scored, scoredWord{
+				word:  w,
+				score: float64(count) * invTotal * idfVal,
+			})
+		}
 	}
 
 	slices.SortFunc(scored, func(a, b scoredWord) int {
