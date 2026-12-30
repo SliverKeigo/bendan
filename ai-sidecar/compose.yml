@@ -1,0 +1,16 @@
+services:
+  bendan-ai:
+    build: .
+    container_name: bendan-ai
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      MODEL_CACHE_DIR: /cache
+      HF_ENDPOINT: https://hf-mirror.com
+      ORT_THREADS: "2"
+    volumes:
+      - ./cache:/cache
+    deploy:
+      resources:
+        limits:
+          memory: 900M
