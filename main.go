@@ -65,8 +65,8 @@ func main() {
 						VisionModel: utils.Config("learning_vision_model"),
 					}); aiClient != nil {
 						engine.SetAIClient(aiClient)
-						log.Printf("learning ai sidecar enabled embed=%v ocr=%v vision=%v",
-							aiClient.HasEmbedding(), aiClient.HasOCR(), aiClient.HasVision())
+						log.Printf("learning ai sidecar enabled embed=%v vision=%v",
+							aiClient.HasEmbedding(), aiClient.HasVision())
 					}
 					commands.SetLearningEngine(engine)
 					go engine.RunBackground(ctx, bot)

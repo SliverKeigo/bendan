@@ -1,5 +1,3 @@
-import base64
-import io
 import os
 import threading
 import urllib.request
@@ -9,9 +7,7 @@ from typing import List
 import numpy as np
 import onnxruntime as ort
 from fastapi import FastAPI, HTTPException
-from PIL import Image
 from pydantic import BaseModel
-from rapidocr_onnxruntime import RapidOCR
 from tokenizers import Tokenizer
 
 CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "/cache")) / "bge-small-zh-v1.5"
@@ -90,30 +86,23 @@ class Embedder:
 
 
 embedder: Embedder | None = None
-ocr_engine: RapidOCR | None = None
-ocr_lock = threading.Lock()
 
 app = FastAPI(title="bendan-ai")
 
 
 @app.on_event("startup")
 def startup() -> None:
-    global embedder, ocr_engine
+    global embedder
     embedder = Embedder()
-    ocr_engine = RapidOCR()
 
 
 class EmbedRequest(BaseModel):
     texts: List[str]
 
 
-class OCRRequest(BaseModel):
-    image_base64: str
-
-
 @app.get("/health")
 def health():
-    return {"ok": True, "embed_ready": embedder is not None, "ocr_ready": ocr_engine is not None}
+    return {"ok": True, "embed_ready": embedder is not None}
 
 
 @app.post("/embed")
@@ -123,27 +112,3 @@ def embed(req: EmbedRequest):
     if len(req.texts) > 64:
         raise HTTPException(status_code=400, detail="too many texts (max 64)")
     return {"embeddings": embedder.encode(req.texts)}
-
-
-@app.post("/ocr")
-def ocr(req: OCRRequest):
-    if ocr_engine is None:
-        raise HTTPException(status_code=503, detail="ocr not ready")
-    try:
-        raw = base64.b64decode(req.image_base64)
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
-        arr = np.array(img)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"invalid image: {exc}")
-
-    with ocr_lock:
-        result, _ = ocr_engine(arr)
-    if not result:
-        return {"text": ""}
-    lines = []
-    for item in result:
-        if len(item) >= 3:
-            text, score = str(item[1]).strip(), float(item[2])
-            if text and score >= 0.55:
-                lines.append(text)
-    return {"text": " ".join(lines)}

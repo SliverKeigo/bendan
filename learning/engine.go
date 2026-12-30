@@ -334,7 +334,7 @@ func (e *Engine) noteContextUpserted(ctx context.Context, keywords string, nowUn
 
 func (e *Engine) enqueueUntaggedMemes(canonical string) {
 	ai := e.aiClient()
-	if !ai.HasOCR() && !ai.HasVision() {
+	if !ai.HasVision() {
 		return
 	}
 	rest := canonical
@@ -356,8 +356,7 @@ func (e *Engine) enqueueUntaggedMemes(canonical string) {
 		e.mediaTagsMu.RLock()
 		tag, exists := e.mediaTags[mediaID]
 		e.mediaTagsMu.RUnlock()
-		needsTag := !exists || (ai.HasVision() && tag.VLMDesc == "")
-		if needsTag {
+		if !exists || tag.VLMDesc == "" {
 			select {
 			case e.aiMediaCh <- mediaID:
 			default:
@@ -1123,7 +1122,7 @@ func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec [
 		}
 	}
 
-	// Fast lexical match against OCR text & VLM tags (works even when embedding sidecar is offline).
+	// Fast lexical match against VLM tags and description (works even when embedding sidecar is offline).
 	if len(cands) == 0 {
 		lowerPlain := strings.ToLower(strings.TrimSpace(plainText))
 		if utf8.RuneCountInString(lowerPlain) >= 2 {
@@ -1132,17 +1131,17 @@ func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec [
 				score := 0.0
 				for _, t := range tag.Tags {
 					lt := strings.ToLower(t)
-					if lt != "" && (lowerPlain == lt || (utf8.RuneCountInString(lt) >= 2 && strings.Contains(lowerPlain, lt))) {
+					if lt != "" && lt != "表情包" && lt != "卡通" && (lowerPlain == lt || (utf8.RuneCountInString(lt) >= 2 && strings.Contains(lowerPlain, lt))) {
 						score += 1.0
 					}
 				}
-				if tag.OCRText != "" {
-					lo := strings.ToLower(tag.OCRText)
-					if lowerPlain == lo || (utf8.RuneCountInString(lowerPlain) >= 2 && strings.Contains(lo, lowerPlain)) {
-						score += 1.2
+				if tag.VLMDesc != "" {
+					ld := strings.ToLower(tag.VLMDesc)
+					if lowerPlain == ld || (utf8.RuneCountInString(lowerPlain) >= 2 && strings.Contains(ld, lowerPlain)) {
+						score += 1.0
 					} else {
 						for _, kw := range kwSet {
-							if utf8.RuneCountInString(kw) >= 2 && strings.Contains(lo, strings.ToLower(kw)) {
+							if utf8.RuneCountInString(kw) >= 2 && strings.Contains(ld, strings.ToLower(kw)) {
 								score += 0.6
 							}
 						}
@@ -1855,33 +1854,27 @@ func (e *Engine) embedSingleContext(ctx context.Context, c ChatContext) {
 
 func (e *Engine) tagSingleMedia(ctx context.Context, mediaID string) {
 	ai := e.aiClient()
-	if e.media == nil || (!ai.HasOCR() && !ai.HasVision()) {
+	if e.media == nil || (!ai.HasVision() && !ai.HasEmbedding()) {
 		return
 	}
 	e.mediaTagsMu.RLock()
 	existing, hasExisting := e.mediaTags[mediaID]
 	e.mediaTagsMu.RUnlock()
 
-	needOCR := ai.HasOCR() && (!hasExisting || existing.OCRText == "")
 	needVision := ai.HasVision() && (!hasExisting || existing.VLMDesc == "")
-	if !needOCR && !needVision && (!ai.HasEmbedding() || e.memeVecs.Has(mediaID)) {
+	needEmbed := ai.HasEmbedding() && !e.memeVecs.Has(mediaID)
+	if !needVision && !needEmbed {
 		return
 	}
-
-	data, _, err := e.media.LoadMedia(mediaID)
-	if err != nil || len(data) == 0 {
-		return
-	}
-	b64 := EncodeImageForAI(data, mediaID)
 
 	tag := existing
 	tag.MediaID = mediaID
-	if needOCR {
-		if text, ocrErr := ai.OCR(ctx, b64); ocrErr == nil {
-			tag.OCRText = text
-		}
-	}
 	if needVision {
+		data, _, err := e.media.LoadMedia(mediaID)
+		if err != nil || len(data) == 0 {
+			return
+		}
+		b64 := EncodeImageForAI(data, mediaID)
 		if desc, tags, vErr := ai.VisionTag(ctx, b64); vErr == nil {
 			if desc != "" {
 				tag.VLMDesc = desc
@@ -1892,11 +1885,8 @@ func (e *Engine) tagSingleMedia(ctx context.Context, mediaID string) {
 		}
 	}
 
-	// Build combined searchable description for dense semantic embedding.
+	// Build combined searchable description from VLM description + emotion/scene tags.
 	var parts []string
-	if tag.OCRText != "" {
-		parts = append(parts, tag.OCRText)
-	}
 	if tag.VLMDesc != "" {
 		parts = append(parts, tag.VLMDesc)
 	}
@@ -1908,6 +1898,9 @@ func (e *Engine) tagSingleMedia(ctx context.Context, mediaID string) {
 		if vecs, embErr := ai.EmbedBatch(ctx, []string{summary}); embErr == nil && len(vecs) > 0 {
 			tag.Embedding = vecs[0]
 		}
+	}
+	if tag.VLMDesc == "" && len(tag.Embedding) == 0 {
+		return
 	}
 	tag.UpdatedAt = e.now().Unix()
 	if err := e.store.UpsertMediaTag(ctx, tag); err == nil {
@@ -1965,14 +1958,14 @@ func (e *Engine) runStartupAIBackfill(ctx context.Context) {
 		}
 	}
 
-	// Backfill untagged cached memes (OCR + optional VLM + semantic embedding).
-	if e.media != nil && (ai.HasOCR() || ai.HasVision()) {
+	// Backfill untagged or un-embedded cached memes (VLM + semantic embedding).
+	if e.media != nil && (ai.HasVision() || ai.HasEmbedding()) {
 		ids := e.media.ListMediaIDs()
 		var todo []string
 		e.mediaTagsMu.RLock()
 		for _, id := range ids {
 			tag, exists := e.mediaTags[id]
-			if !exists || (ai.HasVision() && tag.VLMDesc == "") {
+			if (ai.HasVision() && (!exists || tag.VLMDesc == "")) || (ai.HasEmbedding() && exists && tag.VLMDesc != "" && !e.memeVecs.Has(id)) {
 				todo = append(todo, id)
 			}
 		}

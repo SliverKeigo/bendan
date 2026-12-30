@@ -20,12 +20,11 @@ import (
 const (
 	aiEmbedTimeout  = 250 * time.Millisecond // tight timeout on live reply path
 	aiBatchTimeout  = 15 * time.Second       // generous timeout for background backfill
-	aiOCRTimeout    = 10 * time.Second
 	aiVisionTimeout = 30 * time.Second
 )
 
-// AIClient talks to the optional local bendan-ai sidecar (bge-small-zh ONNX embedding
-// + RapidOCR) and optional local VLM endpoint for meme tagging. All methods fail fast
+// AIClient talks to the optional local bendan-ai sidecar (bge-small-zh ONNX embedding)
+// and optional local VLM endpoint for meme tagging. All methods fail fast
 // and gracefully when endpoints are unset or temporarily offline.
 type AIClient struct {
 	baseURL    string
@@ -62,7 +61,6 @@ func NewAIClient(cfg AIConfig) *AIClient {
 }
 
 func (c *AIClient) HasEmbedding() bool { return c != nil && c.baseURL != "" }
-func (c *AIClient) HasOCR() bool       { return c != nil && c.baseURL != "" }
 func (c *AIClient) HasVision() bool    { return c != nil && c.visionURL != "" && c.visionModel != "" }
 
 func (c *AIClient) Embed(ctx context.Context, text string) ([]float32, error) {
@@ -110,42 +108,13 @@ func (c *AIClient) embedWithClient(ctx context.Context, client *http.Client, tex
 	return out.Embeddings, nil
 }
 
-func (c *AIClient) OCR(ctx context.Context, imageBase64 string) (string, error) {
-	if !c.HasOCR() || imageBase64 == "" {
-		return "", errors.New("ocr unavailable")
-	}
-	body, _ := json.Marshal(map[string]string{"image_base64": imageBase64})
-	ctxReq, cancel := context.WithTimeout(ctx, aiOCRTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctxReq, http.MethodPost, c.baseURL+"/ocr", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.batchHTTP.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("ocr status %d", resp.StatusCode)
-	}
-	var out struct {
-		Text string `json:"text"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out.Text), nil
-}
-
 // VisionTag calls an Ollama-compatible /api/generate vision endpoint on demand
 // with short keep_alive so host GPU VRAM is released immediately when idle.
 func (c *AIClient) VisionTag(ctx context.Context, imageBase64 string) (desc string, tags []string, err error) {
 	if !c.HasVision() || imageBase64 == "" {
 		return "", nil, errors.New("vision unavailable")
 	}
-	prompt := `请用极简中文总结这张QQ表情包，只输出JSON不要多余解释：{"desc":"一句话描述画面和文字","tags":["情绪或适用场景关键词1","关键词2","关键词3","关键词4"]}。例如：{"desc":"流汗黄豆写着确实","tags":["无语","确实","赞同","尴尬"]}`
+	prompt := `请用极简中文总结这张QQ表情包，只输出JSON不要多余解释：{"desc":"一句话描述画面并带上图中文字","tags":["情绪或适用场景关键词1","关键词2","关键词3","关键词4"]}。tags不要写“表情包”“卡通”这种泛词。例如：{"desc":"流汗黄豆写着确实","tags":["无语","确实","赞同","尴尬"]}`
 	payload := map[string]any{
 		"model":      c.visionModel,
 		"prompt":     prompt,

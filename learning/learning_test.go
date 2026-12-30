@@ -1186,7 +1186,7 @@ func TestShortBigramSlidingTopicSynonymsAndSemanticMemeTags(t *testing.T) {
 
 	engine.SetAIClient(NewAIClient(AIConfig{SidecarURL: mockSrv.URL}))
 	_ = store.UpsertMediaTag(ctx, MediaTag{
-		MediaID: memeID, OCRText: "困死了想睡觉", Tags: []string{"好困", "睡觉"},
+		MediaID: memeID, VLMDesc: "困死了想睡觉的猫", Tags: []string{"好困", "睡觉"},
 		Embedding: vecSleep, UpdatedAt: baseTS,
 	})
 	engine.loadVectorsAndMediaTags(ctx)
