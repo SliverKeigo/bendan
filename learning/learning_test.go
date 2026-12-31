@@ -678,11 +678,14 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 		t.Fatal("pure text with 2 messages must still respect RepeatThreshold=3")
 	}
 
-	// 2. Meme battle fallback in DecideReply without @bot (dispersed count=1 pairs).
+	// 2. Meme battle fallback in DecideReply without @bot (requires >= minPopularMemePool distinct popular memes).
 	gBattle := "g-battle"
-	for i := 0; i < memePopularMinHits; i++ {
-		_, _ = store.UpsertLearningPair(ctx, "上文-"+strconv.Itoa(i), memeB, gBattle, memeB, baseTime.Unix()+int64(i), 6, MaxAnswerVariants)
+	seedPopular := func(gid, meme string, tagPrefix string) {
+		for i := 0; i < memePopularMinHits; i++ {
+			_, _ = store.UpsertLearningPair(ctx, tagPrefix+"-"+strconv.Itoa(i), meme, gid, meme, baseTime.Unix()+int64(i), 6, MaxAnswerVariants)
+		}
 	}
+	seedPopular(gBattle, memeB, "上文B")
 	// Low-frequency memeC (only 1 hit total) must not enter popular pool.
 	_, _ = store.UpsertLearningPair(ctx, "偶发上文", memeC, gBattle, memeC, baseTime.Unix(), 6, MaxAnswerVariants)
 
@@ -696,19 +699,36 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 		TargetsBot: false,
 	}
 
+	// Pool has only 1 popular meme (< minPopularMemePool=5) -> must stay silent to avoid spamming one sticker.
+	for i := 0; i < 60; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			t.Fatalf("small meme pool (< %d) should not trigger unprompted meme battle, got %q", minPopularMemePool, reply)
+		}
+	}
+
+	// Seed 4 more distinct popular memes to satisfy minPopularMemePool=5.
+	memeE := saveMeme(130, 140, 150, "m-e")
+	memeF := saveMeme(160, 170, 180, "m-f")
+	memeG := saveMeme(190, 200, 210, "m-g")
+	memeH := saveMeme(220, 230, 240, "m-h")
+	seedPopular(gBattle, memeE, "上文E")
+	seedPopular(gBattle, memeF, "上文F")
+	seedPopular(gBattle, memeG, "上文G")
+	seedPopular(gBattle, memeH, "上文H")
+
 	gotReply := ""
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 200; i++ {
 		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
 			gotReply = reply
 			break
 		}
 	}
-	if gotReply != memeB {
-		t.Fatalf("meme battle reply = %q, want popular %q", gotReply, memeB)
+	if gotReply == "" || gotReply == memeA || gotReply == memeC {
+		t.Fatalf("meme battle reply = %q, want one of the 5 popular memes", gotReply)
 	}
 
-	// Immediately calling again within cooldown must NOT reply.
-	for i := 0; i < 40; i++ {
+	// Immediately calling again within 300s cooldown must NOT reply.
+	for i := 0; i < 80; i++ {
 		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
 			t.Fatalf("meme battle replied during cooldown: %q", reply)
 		}
@@ -722,7 +742,7 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 	now = baseTime.Add((memeReplyCooldownSec + 5) * time.Second)
 
 	gotPaired := ""
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 200; i++ {
 		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
 			gotPaired = reply
 			break
@@ -732,21 +752,52 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 		t.Fatalf("paired popular meme reply = %q, want %q", gotPaired, memeD)
 	}
 
-	// Banning memeD must fall back to unbanned memeB after cooldown expires.
+	// Recording memeD as recently sent must skip repeating memeD on next unprompted trigger!
+	engine.RecordBotSent(ctx, gBattle, "bot", "bot-meme-d", memeD)
+	now = now.Add((memeReplyCooldownSec + 5) * time.Second)
+	for i := 0; i < 200; i++ {
+		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
+			if reply == memeD {
+				t.Fatalf("meme battle repeated recently-sent sticker %q", memeD)
+			}
+			break
+		}
+	}
+
+	// Banning memeD must block it completely.
 	_, _ = engine.BanKeyword(ctx, memeD, gBattle, false)
 	now = now.Add((memeReplyCooldownSec + 5) * time.Second)
 	gotAfterBan := ""
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 200; i++ {
 		if reply, ok := engine.DecideReply(ctx, memeObs); ok {
 			gotAfterBan = reply
 			break
 		}
 	}
-	if gotAfterBan != memeB {
-		t.Fatalf("post-ban meme reply = %q, want %q", gotAfterBan, memeB)
+	if gotAfterBan == "" || gotAfterBan == memeD {
+		t.Fatalf("post-ban meme reply = %q, want non-banned popular meme", gotAfterBan)
 	}
 
-	// 3. Proactive PlanSpeak can warm up with popular memes even when no text pair reaches threshold=4.
+	// Meta text "发表情包" must NOT falsely match a sticker whose VLM description contains "表情包".
+	metaID := strings.TrimSuffix(strings.TrimPrefix(memeB, "[meme:"), "]")
+	_ = store.UpsertMediaTag(ctx, MediaTag{
+		MediaID: metaID, VLMDesc: "大笑表情包", Tags: []string{"表情包", "搞笑"}, UpdatedAt: baseTime.Unix(),
+	})
+	engine.loadVectorsAndMediaTags(ctx)
+	metaObs := &Observation{
+		Message: ChatMessage{
+			GroupID: "g-meta", UserID: "u1", Canonical: "发表情包", PlainText: "发表情包",
+			Keywords: "发表情包", IsPureText: true, Timestamp: baseTime.Unix() + 10,
+		},
+		GlobalCfg:  engine.GlobalConfig(),
+		GroupCfg:   engine.GroupConfig(ctx, "g-meta"),
+		TargetsBot: true,
+	}
+	if reply, ok := engine.DecideReply(ctx, metaObs); ok {
+		t.Fatalf("meta query 发表情包 falsely triggered sticker %q", reply)
+	}
+
+	// 3. Proactive PlanSpeak can warm up with popular memes once pool >= minPopularMemePool.
 	gSpeak := "g-speak"
 	for i := 0; i < minSpeakDayMessages; i++ {
 		_ = store.SaveMessage(ctx, ChatMessage{
@@ -755,14 +806,20 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 			IsPureText: true, Timestamp: baseTime.Unix() + int64(i),
 		})
 	}
-	for i := 0; i < memePopularMinHits; i++ {
-		_, _ = store.UpsertLearningPair(ctx, "暖场图上文-"+strconv.Itoa(i), memeB, gSpeak, memeB, baseTime.Unix()+int64(i), 6, MaxAnswerVariants)
+	for idx, m := range []string{memeB, memeE, memeF, memeG, memeH} {
+		seedPopular(gSpeak, m, "暖场图上文-"+strconv.Itoa(idx))
 	}
 	now = baseTime.Add(10 * time.Minute)
 
-	gid, msgs, _, ok := engine.PlanSpeak(ctx, "bot")
-	if !ok || gid != gSpeak || len(msgs) != 1 || msgs[0] != memeB {
-		t.Fatalf("meme-only PlanSpeak = (%q, %#v, %v), want (%q, [%q], true)", gid, msgs, ok, gSpeak, memeB)
+	sawMemeOnly := false
+	for i := 0; i < 60; i++ {
+		if gid, msgs, _, ok := engine.PlanSpeak(ctx, "bot"); ok && gid == gSpeak && len(msgs) == 1 && isPureMemeCanonical(msgs[0]) {
+			sawMemeOnly = true
+			break
+		}
+	}
+	if !sawMemeOnly {
+		t.Fatal("meme-only PlanSpeak never fired with >= 5 popular memes")
 	}
 
 	// When text warm-up pairs also exist, PlanSpeak produces both text and meme warm-ups.
@@ -770,13 +827,13 @@ func TestProactiveMemeBattleSpeakAndRepeat(t *testing.T) {
 		_, _ = store.UpsertLearningPair(ctx, "文字暖场上文", "大家下午好呀", gSpeak, "大家下午好呀", baseTime.Unix(), 6, MaxAnswerVariants)
 	}
 	sawMeme, sawText := false, false
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 100; i++ {
 		_, planMsgs, _, ok := engine.PlanSpeak(ctx, "bot")
 		if !ok {
 			t.Fatal("PlanSpeak unexpectedly returned ok=false")
 		}
 		for _, m := range planMsgs {
-			if m == memeB {
+			if isPureMemeCanonical(m) {
 				sawMeme = true
 			}
 			if m == "大家下午好呀" {

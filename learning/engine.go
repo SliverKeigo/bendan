@@ -28,16 +28,18 @@ const (
 	maxLearnPlainRunes    = 150
 	maxLearnLines         = 4
 	memeRepeatThreshold   = 2
-	memeReplyProbability  = 0.20
-	memeReplyCooldownSec  = 90
+	memeReplyProbability  = 0.08
+	memeReplyCooldownSec  = 300
 	memeSpeakProbability  = 0.30
+	memeSpeakFallbackProb = 0.30
 	memePopularMinHits    = 3
+	minPopularMemePool    = 5
 	popularMemePoolLimit  = 50
 	maxPopularMemeWeight  = 20
 	fuzzyTopContexts      = 5
 	semanticContextMinSim = 0.78
-	semanticMemeMinSim    = 0.72
-	textToMemeProbability = 0.25
+	semanticMemeMinSim    = 0.78
+	textToMemeProbability = 0.06
 	freshnessHalfLifeSec  = 7 * 86400.0
 	recentReplyMemory     = 8
 	repeatPenaltyFactor   = 0.10
@@ -1085,13 +1087,13 @@ func (e *Engine) decideSemanticAndMemeTagReply(ctx context.Context, obs *Observa
 		}
 	}
 
-	// 3b. Contextual text -> tagged meme matching (OCR text + VLM tags + semantic vector).
+	// 3b. Contextual text -> tagged meme matching (VLM tags + semantic vector).
 	if !obs.TargetsBot {
 		if e.isMemeReplyCoolingDown(cur.GroupID, nowUnix) || rand.Float64() >= textToMemeProbability {
 			return "", false
 		}
 	}
-	if meme, ok := e.matchTaggedMemeForText(cur.PlainText, cur.KeywordSet, qVec, cur.GroupID, banWords, blView); ok {
+	if meme, ok := e.matchTaggedMemeForText(cur.PlainText, cur.KeywordSet, qVec, cur.GroupID, obs.TargetsBot, banWords, blView); ok {
 		if !obs.TargetsBot {
 			e.markMemeReply(cur.GroupID, nowUnix)
 		}
@@ -1100,18 +1102,30 @@ func (e *Engine) decideSemanticAndMemeTagReply(ctx context.Context, obs *Observa
 	return "", false
 }
 
-func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec []float32, groupID string, banWords []string, blView map[string]BlacklistEntry) (string, bool) {
+func isGenericMemeWord(w string) bool {
+	switch w {
+	case "表情包", "表情", "卡通", "图片", "动图", "贴纸", "斗图", "搞笑", "可爱", "惊讶表情", "惊讶表情包":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec []float32, groupID string, targetsBot bool, banWords []string, blView map[string]BlacklistEntry) (string, bool) {
 	type memeCand struct {
 		canonical string
 		score     float64
 	}
 	var cands []memeCand
 
-	// Vector match against meme OCR+VLM embeddings.
+	// Vector match against meme VLM embeddings.
 	if len(qVec) > 0 && e.memeVecs.Len() > 0 {
 		for _, h := range e.memeVecs.Search(qVec, semanticMemeMinSim, 8) {
 			canon := "[meme:" + h.Key + "]"
 			if !isAllowedCanonical(canon, banWords) || isBlacklistedIn(blView, canon, groupID) || !CanSendCanonical(canon, e.media) {
+				continue
+			}
+			if !targetsBot && e.isRecentBotReply(groupID, canon) {
 				continue
 			}
 			score := h.Similarity
@@ -1125,23 +1139,25 @@ func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec [
 	// Fast lexical match against VLM tags and description (works even when embedding sidecar is offline).
 	if len(cands) == 0 {
 		lowerPlain := strings.ToLower(strings.TrimSpace(plainText))
-		if utf8.RuneCountInString(lowerPlain) >= 2 {
+		isMetaQuery := strings.Contains(lowerPlain, "表情包") || strings.Contains(lowerPlain, "斗图")
+		if utf8.RuneCountInString(lowerPlain) >= 2 && !isMetaQuery {
 			e.mediaTagsMu.RLock()
 			for mediaID, tag := range e.mediaTags {
 				score := 0.0
 				for _, t := range tag.Tags {
 					lt := strings.ToLower(t)
-					if lt != "" && lt != "表情包" && lt != "卡通" && (lowerPlain == lt || (utf8.RuneCountInString(lt) >= 2 && strings.Contains(lowerPlain, lt))) {
+					if lt != "" && !isGenericMemeWord(lt) && (lowerPlain == lt || (utf8.RuneCountInString(lt) >= 2 && strings.Contains(lowerPlain, lt))) {
 						score += 1.0
 					}
 				}
 				if tag.VLMDesc != "" {
 					ld := strings.ToLower(tag.VLMDesc)
-					if lowerPlain == ld || (utf8.RuneCountInString(lowerPlain) >= 2 && strings.Contains(ld, lowerPlain)) {
+					if lowerPlain == ld || (utf8.RuneCountInString(lowerPlain) >= 2 && !isGenericMemeWord(lowerPlain) && strings.Contains(ld, lowerPlain)) {
 						score += 1.0
 					} else {
 						for _, kw := range kwSet {
-							if utf8.RuneCountInString(kw) >= 2 && strings.Contains(ld, strings.ToLower(kw)) {
+							lkw := strings.ToLower(kw)
+							if utf8.RuneCountInString(lkw) >= 2 && !isGenericMemeWord(lkw) && strings.Contains(ld, lkw) {
 								score += 0.6
 							}
 						}
@@ -1152,6 +1168,9 @@ func (e *Engine) matchTaggedMemeForText(plainText string, kwSet []string, qVec [
 				}
 				canon := "[meme:" + mediaID + "]"
 				if !isAllowedCanonical(canon, banWords) || isBlacklistedIn(blView, canon, groupID) || !CanSendCanonical(canon, e.media) {
+					continue
+				}
+				if !targetsBot && e.isRecentBotReply(groupID, canon) {
 					continue
 				}
 				if e.isRecentBotReply(groupID, canon) {
@@ -1247,7 +1266,13 @@ func (e *Engine) decideMemeBattleReply(ctx context.Context, obs *Observation, ct
 		}
 	}
 
-	msg, ok := e.pickPopularMeme(ctx, cur.GroupID, cur.Canonical, preferred, banWords)
+	minPool := minPopularMemePool
+	skipRecent := true
+	if obs.TargetsBot {
+		minPool = 1
+		skipRecent = false
+	}
+	msg, ok := e.pickPopularMeme(ctx, cur.GroupID, cur.Canonical, preferred, banWords, minPool, skipRecent)
 	if !ok {
 		return "", false
 	}
@@ -1257,7 +1282,7 @@ func (e *Engine) decideMemeBattleReply(ctx context.Context, obs *Observation, ct
 	return msg, true
 }
 
-func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical string, preferred map[string]struct{}, banWords []string) (string, bool) {
+func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical string, preferred map[string]struct{}, banWords []string, minPool int, skipRecent bool) (string, bool) {
 	popular, err := e.store.ListPopularMemes(ctx, groupID, memePopularMinHits, popularMemePoolLimit)
 	if err != nil || len(popular) == 0 {
 		return "", false
@@ -1270,6 +1295,7 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 	} else {
 		filtered = make([]PopularMeme, 0, len(popular))
 	}
+	totalEligible := 0
 	for _, cand := range popular {
 		if !isPureMemeCanonical(cand.Keywords) || cand.Keywords == excludeCanonical {
 			continue
@@ -1283,9 +1309,13 @@ func (e *Engine) pickPopularMeme(ctx context.Context, groupID, excludeCanonical 
 		if !CanSendCanonical(cand.Keywords, e.media) {
 			continue
 		}
+		totalEligible++
+		if skipRecent && e.isRecentBotReply(groupID, cand.Keywords) {
+			continue
+		}
 		filtered = append(filtered, cand)
 	}
-	if len(filtered) == 0 {
+	if totalEligible < minPool || len(filtered) == 0 {
 		return "", false
 	}
 	if len(preferred) > 0 {
@@ -1694,11 +1724,13 @@ func (e *Engine) PlanSpeak(ctx context.Context, botID string) (groupID string, m
 		}
 
 		if len(speakList) == 0 {
-			if meme, ok := e.pickPopularMeme(ctx, gid, lastBotCanonical, nil, banWords); ok {
-				speakList = append(speakList, meme)
+			if rand.Float64() < memeSpeakFallbackProb {
+				if meme, ok := e.pickPopularMeme(ctx, gid, lastBotCanonical, nil, banWords, minPopularMemePool, true); ok {
+					speakList = append(speakList, meme)
+				}
 			}
 		} else if rand.Float64() < memeSpeakProbability {
-			if meme, ok := e.pickPopularMeme(ctx, gid, lastBotCanonical, nil, banWords); ok {
+			if meme, ok := e.pickPopularMeme(ctx, gid, lastBotCanonical, nil, banWords, minPopularMemePool, true); ok {
 				if len(speakList) < cfg.SpeakContinuouslyMaxLen && rand.IntN(2) == 0 {
 					speakList = append(speakList, meme)
 				} else {
